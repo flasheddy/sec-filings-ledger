@@ -13,6 +13,12 @@ wheels/
 .env
 out/
 
+# SQLite state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
 # Tool caches
 .ruff_cache/
 .pytest_cache/

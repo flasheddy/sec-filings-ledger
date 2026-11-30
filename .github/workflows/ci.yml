@@ -25,6 +25,7 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
+          python-version: "3.13"
 
       - name: Install just
         uses: taiki-e/install-action@v2
@@ -38,6 +39,9 @@ jobs:
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
             | sudo tar -xz -C /usr/local/bin gitleaks
           gitleaks version
+
+      - name: Verify lockfile
+        run: uv lock --check
 
       - name: Install pinned dependencies
         run: uv sync --frozen
