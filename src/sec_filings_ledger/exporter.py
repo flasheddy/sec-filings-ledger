@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -107,12 +107,21 @@ def _write_parquet(
     destination: Path,
     schema: pa.Schema,
 ) -> Path:
+    """Write Parquet atomically; all pyarrow-stubs gaps are isolated here."""
     arrays: list[pa.Array[Any]] = []
     for name, arrow_type, nullable in _schema_fields(schema):
         values = [row.get(name) for row in rows]
         if not nullable and any(value is None for value in values):
             raise ValueError(f"non-nullable export field {name!r} contains nulls")
-        arrays.append(_arrow_array(values, arrow_type))
+        arrays.append(
+            cast(
+                "pa.Array[Any]",
+                pa.array(  # pyright: ignore[reportUnknownMemberType]
+                    _arrow_values(values, arrow_type),
+                    type=arrow_type,
+                ),
+            )
+        )
     table = pa.Table.from_arrays(arrays, schema=schema)
     temp_path = destination.parent / f".{destination.name}.tmp.{uuid.uuid4().hex}"
     try:
@@ -128,41 +137,17 @@ def _write_parquet(
 
 
 def _schema_fields(schema: pa.Schema) -> list[tuple[str, pa.DataType, bool]]:
-    fields: list[tuple[str, pa.DataType, bool]] = []
-    for index in range(len(schema)):
-        field = cast(
-            "pa.Field[pa.DataType]",
-            schema.field(index),  # pyright: ignore[reportUnknownMemberType]
-        )
-        fields.append((schema.names[index], field.type, field.nullable))
-    return fields
+    fields = cast("Iterable[pa.Field[pa.DataType]]", schema)
+    return [(field.name, field.type, field.nullable) for field in fields]
 
 
-def _arrow_array(values: Sequence[Any], arrow_type: pa.DataType) -> pa.Array[Any]:
+def _arrow_values(values: Sequence[Any], arrow_type: pa.DataType) -> list[Any]:
     if pa.types.is_boolean(arrow_type):
-        return cast(
-            "pa.Array[Any]",
-            pa.array(  # pyright: ignore[reportUnknownMemberType]
-                [None if value is None else bool(value) for value in values],
-                type=arrow_type,
-            ),
-        )
+        return [None if value is None else bool(value) for value in values]
     if pa.types.is_int64(arrow_type):
-        return cast(
-            "pa.Array[Any]",
-            pa.array(  # pyright: ignore[reportUnknownMemberType]
-                [None if value is None else int(value) for value in values],
-                type=arrow_type,
-            ),
-        )
+        return [None if value is None else int(value) for value in values]
     if pa.types.is_string(arrow_type):
-        return cast(
-            "pa.Array[Any]",
-            pa.array(  # pyright: ignore[reportUnknownMemberType]
-                [None if value is None else str(value) for value in values],
-                type=arrow_type,
-            ),
-        )
+        return [None if value is None else str(value) for value in values]
     raise TypeError(f"unsupported Arrow type: {arrow_type}")
 
 
