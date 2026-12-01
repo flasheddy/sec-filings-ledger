@@ -17,7 +17,7 @@ flowchart TD
 
 ## Prerequisites
 
-- Python `>=3.12`
+- Python `>=3.13`
 - [`uv`](https://docs.astral.sh/uv/) package manager
 - [`just`](https://github.com/casey/just) command runner
 - [`gitleaks`](https://github.com/gitleaks/gitleaks) for the secret-scan gate

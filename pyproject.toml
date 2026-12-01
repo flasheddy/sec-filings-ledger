@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Track SEC EDGAR filings in a local SQLite ledger and export snapshots or deltas."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
     "httpx>=0.28.0",
     "pyarrow>=18.0.0",
@@ -31,7 +31,7 @@ packages = ["src/sec_filings_ledger"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py313"
 extend-exclude = ["proposal", "out"]
 
 [tool.ruff.lint]
@@ -67,7 +67,7 @@ max-complexity = 10
 
 [tool.basedpyright]
 typeCheckingMode = "strict"
-pythonVersion = "3.12"
+pythonVersion = "3.13"
 failOnWarnings = true
 enableTypeIgnoreComments = false
 include = ["src", "tests"]
