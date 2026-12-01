@@ -7,7 +7,7 @@ import json
 import re
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TypeGuard
 
 import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -21,30 +21,43 @@ FISCAL_YEAR_END_RE = re.compile(r"^(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])$")
 MIN_DOCUMENT_SIZE = 0
 
 
-class _StrictModel(BaseModel):
+class _ApiPayloadModel(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
 
-def _blank_to_none(value: Any) -> Any:
-    if isinstance(value, str) and not value.strip():
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _blank_to_none(value: object) -> str | None:
+    if value is None:
         return None
-    return value
+    if not isinstance(value, str):
+        raise ValueError("expected a string or null")
+    return None if not value.strip() else value
 
 
-def _clean_optional_strings(value: Any) -> list[str | None]:
-    if not isinstance(value, list):
+def _clean_optional_strings(value: object) -> list[str | None]:
+    if not _is_object_list(value):
         raise ValueError("expected a list of strings")
-    values = cast(list[Any], value)
-    return [_blank_to_none(item) for item in values]
+    return [_blank_to_none(item) for item in value]
 
 
-def _string_list(value: Any) -> list[str]:
+def _string_list(value: object) -> list[str]:
     if value is None:
         return []
-    if not isinstance(value, list):
+    if not _is_object_list(value):
         raise ValueError("expected a list")
-    values = cast(list[Any], value)
-    return [str(item).strip() for item in values if item is not None and str(item).strip()]
+    strings: list[str] = []
+    for item in value:
+        if item is None:
+            continue
+        if not isinstance(item, str):
+            raise ValueError("expected a list of strings")
+        stripped = item.strip()
+        if stripped:
+            strings.append(stripped)
+    return strings
 
 
 def _require_date(value: str, field_name: str) -> str:
@@ -122,7 +135,7 @@ def document_local_path(
     return destination
 
 
-class RecentFilings(_StrictModel):
+class RecentFilings(_ApiPayloadModel):
     accession_number: list[str] = Field(alias="accessionNumber")
     filing_date: list[str] = Field(alias="filingDate")
     report_date: list[str | None] = Field(alias="reportDate")
@@ -138,32 +151,37 @@ class RecentFilings(_StrictModel):
 
     @field_validator("accession_number", mode="before")
     @classmethod
-    def _validate_accessions(cls, value: Any) -> list[str]:
-        if not isinstance(value, list):
+    def _validate_accessions(cls, value: object) -> list[str]:
+        if not _is_object_list(value):
             raise ValueError("accessionNumber must be a list")
-        accessions = cast(list[Any], value)
-        for item in accessions:
+        accessions: list[str] = []
+        for item in value:
             if not isinstance(item, str) or not ACCESSION_RE.fullmatch(item):
                 raise ValueError(f"invalid accession number {item!r}")
-        return cast(list[str], accessions)
+            accessions.append(item)
+        return accessions
 
     @field_validator("filing_date", mode="before")
     @classmethod
-    def _validate_filing_dates(cls, value: Any) -> list[str]:
-        if not isinstance(value, list):
+    def _validate_filing_dates(cls, value: object) -> list[str]:
+        if not _is_object_list(value):
             raise ValueError("filingDate must be a list")
-        dates = cast(list[Any], value)
-        return [_require_date(item, "filingDate") for item in dates]
+        dates: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("filingDate entries must be strings")
+            dates.append(_require_date(item, "filingDate"))
+        return dates
 
     @field_validator("report_date", mode="before")
     @classmethod
-    def _validate_report_dates(cls, value: Any) -> list[str | None]:
+    def _validate_report_dates(cls, value: object) -> list[str | None]:
         cleaned = _clean_optional_strings(value)
         return [None if item is None else _require_date(item, "reportDate") for item in cleaned]
 
     @field_validator("acceptance_datetime", mode="before")
     @classmethod
-    def _validate_acceptance(cls, value: Any) -> list[str | None]:
+    def _validate_acceptance(cls, value: object) -> list[str | None]:
         cleaned = _clean_optional_strings(value)
         return [
             None if item is None else canonical_utc(item, "acceptanceDateTime") for item in cleaned
@@ -171,12 +189,11 @@ class RecentFilings(_StrictModel):
 
     @field_validator("form", mode="before")
     @classmethod
-    def _validate_forms(cls, value: Any) -> list[str]:
-        if not isinstance(value, list):
+    def _validate_forms(cls, value: object) -> list[str]:
+        if not _is_object_list(value):
             raise ValueError("form must be a list")
-        values = cast(list[Any], value)
         forms: list[str] = []
-        for item in values:
+        for item in value:
             if not isinstance(item, str) or not item.strip():
                 raise ValueError("form must be a non-empty string")
             forms.append(item.strip().upper())
@@ -184,13 +201,13 @@ class RecentFilings(_StrictModel):
 
     @field_validator("file_number", "primary_doc_description", mode="before")
     @classmethod
-    def _validate_optional_text(cls, value: Any) -> list[str | None]:
+    def _validate_optional_text(cls, value: object) -> list[str | None]:
         cleaned = _clean_optional_strings(value)
         return [item.strip() if isinstance(item, str) else None for item in cleaned]
 
     @field_validator("primary_document", mode="before")
     @classmethod
-    def _validate_primary_documents(cls, value: Any) -> list[str | None]:
+    def _validate_primary_documents(cls, value: object) -> list[str | None]:
         cleaned = _clean_optional_strings(value)
         return [
             None if item is None else validate_primary_document(item.strip()) for item in cleaned
@@ -198,44 +215,44 @@ class RecentFilings(_StrictModel):
 
     @field_validator("items", mode="before")
     @classmethod
-    def _validate_items(cls, value: Any) -> list[list[str]]:
-        if not isinstance(value, list):
+    def _validate_items(cls, value: object) -> list[list[str]]:
+        if not _is_object_list(value):
             raise ValueError("items must be a list")
-        values = cast(list[Any], value)
         normalized: list[list[str]] = []
-        for entry in values:
+        for entry in value:
             if entry is None:
                 normalized.append([])
             elif isinstance(entry, str):
                 normalized.append([part.strip() for part in entry.split(",") if part.strip()])
-            elif isinstance(entry, list):
-                parts = cast(list[Any], entry)
-                normalized.append([str(part).strip() for part in parts if str(part).strip()])
+            elif _is_object_list(entry):
+                normalized.append([str(part).strip() for part in entry if str(part).strip()])
             else:
                 raise ValueError("items entries must be strings or lists of strings")
         return normalized
 
     @field_validator("size", mode="before")
     @classmethod
-    def _validate_sizes(cls, value: Any) -> list[int]:
-        if not isinstance(value, list):
+    def _validate_sizes(cls, value: object) -> list[int]:
+        if not _is_object_list(value):
             raise ValueError("size must be a list")
-        values = cast(list[Any], value)
-        for item in values:
+        sizes: list[int] = []
+        for item in value:
             if not isinstance(item, int) or isinstance(item, bool) or item < MIN_DOCUMENT_SIZE:
                 raise ValueError("size must be a non-negative integer")
-        return cast(list[int], values)
+            sizes.append(item)
+        return sizes
 
     @field_validator("is_xbrl", "is_inline_xbrl", mode="before")
     @classmethod
-    def _validate_flags(cls, value: Any) -> list[int]:
-        if not isinstance(value, list):
+    def _validate_flags(cls, value: object) -> list[int]:
+        if not _is_object_list(value):
             raise ValueError("XBRL flags must be a list")
-        values = cast(list[Any], value)
-        for item in values:
-            if item not in (0, 1):
+        flags: list[int] = []
+        for item in value:
+            if not isinstance(item, int | float) or item not in (0, 1):
                 raise ValueError("XBRL flags must be 0 or 1")
-        return [int(item) for item in values]
+            flags.append(int(item))
+        return flags
 
     @model_validator(mode="after")
     def _equal_parallel_lengths(self) -> RecentFilings:
@@ -258,12 +275,12 @@ class RecentFilings(_StrictModel):
         return self
 
 
-class FilingsBlock(_StrictModel):
+class FilingsBlock(_ApiPayloadModel):
     recent: RecentFilings
-    files: list[Any] = Field(default_factory=list)
+    files: list[object] = Field(default_factory=list)
 
 
-class SubmissionsResponse(_StrictModel):
+class SubmissionsResponse(_ApiPayloadModel):
     cik: str
     name: str
     tickers: list[str] = Field(default_factory=list)
@@ -275,31 +292,31 @@ class SubmissionsResponse(_StrictModel):
 
     @field_validator("cik", mode="before")
     @classmethod
-    def _normalize_cik(cls, value: Any) -> str:
+    def _normalize_cik(cls, value: object) -> str:
         if not isinstance(value, str) or not CIK_DIGITS_RE.fullmatch(value) or int(value) == 0:
             raise ValueError("cik must be 1-10 digit characters and non-zero")
         return value.zfill(10)
 
     @field_validator("name", mode="before")
     @classmethod
-    def _normalize_name(cls, value: Any) -> str:
+    def _normalize_name(cls, value: object) -> str:
         if not isinstance(value, str) or not value.strip():
             raise ValueError("name must be a non-empty string")
         return value.strip()
 
     @field_validator("tickers", mode="before")
     @classmethod
-    def _clean_tickers(cls, value: Any) -> list[str]:
+    def _clean_tickers(cls, value: object) -> list[str]:
         return [item.upper() for item in _string_list(value)]
 
     @field_validator("exchanges", mode="before")
     @classmethod
-    def _clean_exchanges(cls, value: Any) -> list[str]:
+    def _clean_exchanges(cls, value: object) -> list[str]:
         return _string_list(value)
 
     @field_validator("sic", "sic_description", "fiscal_year_end", mode="before")
     @classmethod
-    def _normalize_optional(cls, value: Any) -> Any:
+    def _normalize_optional(cls, value: object) -> str | None:
         return _blank_to_none(value)
 
     @model_validator(mode="after")
@@ -342,7 +359,7 @@ class SubmissionsResponse(_StrictModel):
         return records
 
 
-class FilingMetadata(_StrictModel):
+class FilingMetadata(BaseModel):
     cik: str
     accession_number: str
     form: str
