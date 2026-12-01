@@ -208,7 +208,7 @@ def test_retry_after_header_is_honored() -> None:
     clock = FakeClock()
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -230,7 +230,7 @@ def test_exponential_backoff_on_transient_status() -> None:
     clock = FakeClock()
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         if calls <= 2:
@@ -252,7 +252,7 @@ def test_fetch_submissions_retries_mid_stream_without_duplicating_body() -> None
     body = b'{"ok": true}'
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -306,7 +306,7 @@ def test_transport_failure_after_retries() -> None:
 def test_non_retryable_http_status_raises_immediately() -> None:
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         return httpx.Response(404, content=b"not found")
@@ -321,7 +321,7 @@ def test_non_retryable_http_status_raises_immediately() -> None:
 def test_allowlisted_redirect_is_followed() -> None:
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -463,7 +463,7 @@ def test_document_download_retries_mid_stream_without_duplicating_bytes(tmp_path
     body = b"<html>complete</html>"
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         if calls == 1:

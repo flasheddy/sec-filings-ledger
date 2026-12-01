@@ -172,16 +172,21 @@ def _validate_document_url(parsed: httpx.URL, path: str) -> None:
         raise UrlNotAllowedError("document URL must be under the EDGAR archive path")
 
 
+_URL_VALIDATORS: dict[str, Callable[[httpx.URL, str], None]] = {
+    "submissions": _validate_submissions_url,
+    "document": _validate_document_url,
+}
+
+
 def validate_url(url: str, *, kind: Literal["submissions", "document"]) -> str:
     """Validate one EDGAR URL against scheme, host, port, and path rules."""
     parsed = _parse_https_url(url)
     path = _decoded_path(parsed)
-    if kind == "submissions":
-        _validate_submissions_url(parsed, path)
-    elif kind == "document":
-        _validate_document_url(parsed, path)
-    else:
-        raise UrlNotAllowedError(f"unsupported URL kind: {kind}")
+    try:
+        validator = _URL_VALIDATORS[kind]
+    except KeyError:
+        raise UrlNotAllowedError(f"unsupported URL kind: {kind}") from None
+    validator(parsed, path)
     return url
 
 

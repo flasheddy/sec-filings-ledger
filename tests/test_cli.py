@@ -259,7 +259,8 @@ def test_export_changed_only_and_filters(cli_env: Path) -> None:
     assert not (cli_env / "out" / "changes.parquet").exists()
 
 
-def test_user_agent_flag_beats_environment(cli_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures("cli_env")
+def test_user_agent_flag_beats_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SEC_USER_AGENT", "env/1.0 <env@example.com>")
     handler = EdgarHandler({TICKER_CIK: read_fixture_json("submissions_aapl.json")})
     assert (
@@ -294,12 +295,14 @@ def test_module_entrypoint_help() -> None:
     assert "usage" in result.stdout.lower()
 
 
-def test_empty_batch_exit_code_through_cli(cli_env: Path) -> None:
+@pytest.mark.usefixtures("cli_env")
+def test_empty_batch_exit_code_through_cli() -> None:
     handler = EdgarHandler({TICKER_CIK: make_payload([])})
     assert main(["sync", "--cik", "320193"], transport=handler.transport()) == 3
 
 
-def test_unavailable_exit_code_through_cli(cli_env: Path) -> None:
+@pytest.mark.usefixtures("cli_env")
+def test_unavailable_exit_code_through_cli() -> None:
     handler = EdgarHandler({}, fail_ciks=(TICKER_CIK,))
     assert main(["sync", "--cik", "320193"], transport=handler.transport()) == 69
 

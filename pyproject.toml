@@ -70,10 +70,13 @@ typeCheckingMode = "strict"
 pythonVersion = "3.13"
 failOnWarnings = true
 enableTypeIgnoreComments = false
+reportUnusedParameter = "warning"
+reportUnreachable = "warning"
 include = ["src", "tests"]
 executionEnvironments = [
     { root = "tests", extraPaths = ["src", "."], reportPrivateUsage = "none" },
 ]
 
 [tool.pytest.ini_options]
+addopts = ["--strict-markers", "--strict-config"]
 testpaths = ["tests"]
