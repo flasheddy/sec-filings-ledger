@@ -193,6 +193,13 @@ def _open_ledger(path: Path) -> tuple[Ledger | None, int | None]:
         return None, EXIT_UNAVAILABLE
 
 
+def _ledger_open_failure(open_error: int | None) -> int:
+    if open_error is None:
+        print("error: ledger open failed without an error code", file=sys.stderr)
+        return EXIT_UNAVAILABLE
+    return open_error
+
+
 def run_sync(
     options: SyncOptions,
     *,
@@ -212,8 +219,7 @@ def run_sync(
 
     ledger, open_error = _open_ledger(out_dir / "ledger.sqlite")
     if ledger is None:
-        assert open_error is not None
-        return open_error
+        return _ledger_open_failure(open_error)
 
     try:
         return _sync_with_ledger(
@@ -627,8 +633,7 @@ def run_export(options: ExportOptions) -> int:
 
     ledger, open_error = _open_ledger(ledger_path)
     if ledger is None:
-        assert open_error is not None
-        return open_error
+        return _ledger_open_failure(open_error)
 
     try:
         mode: FileMode = cast(FileMode, options.format)

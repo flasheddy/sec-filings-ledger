@@ -3,6 +3,7 @@ name = "sec-filings-ledger"
 version = "0.1.0"
 description = "Track SEC EDGAR filings in a local SQLite ledger and export snapshots or deltas."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.0",

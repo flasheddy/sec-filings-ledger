@@ -777,6 +777,29 @@ def test_schema_version_mismatch_sync_fails_without_modification(tmp_path: Path)
     connection.close()
 
 
+@pytest.mark.parametrize("command", ["sync", "export"])
+def test_ledger_open_without_error_code_exits_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    command: str,
+) -> None:
+    def fail_open(path: Path) -> tuple[None, None]:
+        del path
+        return None, None
+
+    monkeypatch.setattr("sec_filings_ledger.pipeline._open_ledger", fail_open)
+    if command == "sync":
+        assert run_sync(sync_options(tmp_path)) == 69
+    else:
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "ledger.sqlite").touch()
+        assert run_export(ExportOptions(out_dir=out, format="csv")) == 69
+    assert "ledger open failed without an error code" in capsys.readouterr().err
+
+
 def test_select_exit_code_precedence() -> None:
     assert select_exit_code([0, 3, 1, 69, 64]) == 64
     assert select_exit_code([0, 3, 1, 69]) == 69

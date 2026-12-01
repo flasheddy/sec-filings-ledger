@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as distribution_version
 from pathlib import Path
 
 import httpx
 import pytest
 
+import sec_filings_ledger
 from sec_filings_ledger.cli import main
 from sec_filings_ledger.ledger import Ledger
 from tests.conftest import (
@@ -23,7 +26,18 @@ TICKER_CIK = "0000320193"
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--version"]) == 0
-    assert "sec-filings-ledger 0.1.0" in capsys.readouterr().out
+    expected = distribution_version("sec-filings-ledger")
+    assert capsys.readouterr().out.strip() == f"sec-filings-ledger {expected}"
+
+
+def test_version_falls_back_when_distribution_metadata_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(_name: str) -> str:
+        raise PackageNotFoundError
+
+    monkeypatch.setattr(sec_filings_ledger, "version", missing)
+    assert sec_filings_ledger._distribution_version() == "0.0.0+unknown"
 
 
 def test_help_lists_subcommands(capsys: pytest.CaptureFixture[str]) -> None:

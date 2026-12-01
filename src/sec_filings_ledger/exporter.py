@@ -116,7 +116,10 @@ def _write_parquet(
     table = pa.Table.from_arrays(arrays, schema=schema)
     temp_path = destination.parent / f".{destination.name}.tmp.{uuid.uuid4().hex}"
     try:
-        pq.write_table(table, temp_path)  # pyright: ignore[reportUnknownMemberType]
+        with temp_path.open("wb") as handle:
+            pq.write_table(table, handle)  # pyright: ignore[reportUnknownMemberType]
+            handle.flush()
+            os.fsync(handle.fileno())
         temp_path.replace(destination)
     except BaseException:
         temp_path.unlink(missing_ok=True)

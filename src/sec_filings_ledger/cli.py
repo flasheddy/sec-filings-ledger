@@ -10,6 +10,7 @@ from typing import NoReturn
 
 import httpx
 
+from sec_filings_ledger import __version__
 from sec_filings_ledger.config import (
     ConfigError,
     normalize_cik,
@@ -20,8 +21,6 @@ from sec_filings_ledger.config import (
 )
 from sec_filings_ledger.exit_codes import EXIT_EX_USAGE
 from sec_filings_ledger.pipeline import ExportOptions, SyncOptions, run_export, run_sync
-
-VERSION = "0.1.0"
 
 
 class _UsageArgumentParser(argparse.ArgumentParser):
@@ -123,7 +122,7 @@ def _build_parser() -> _UsageArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"sec-filings-ledger {VERSION}",
+        version=f"sec-filings-ledger {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

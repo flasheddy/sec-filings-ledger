@@ -147,6 +147,41 @@ def test_temp_files_are_removed_on_failure(tmp_path: Path, monkeypatch: pytest.M
     assert not (tmp_path / "documents.parquet").exists()
 
 
+def test_parquet_temp_file_is_removed_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def explode(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        del src, dst
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", explode)
+    with pytest.raises(KeyboardInterrupt):
+        export_documents([DOCUMENT_ROW], tmp_path, "parquet")
+    assert not list(tmp_path.glob("*.tmp.*"))
+    assert not (tmp_path / "documents.parquet").exists()
+
+
+def test_parquet_export_fsyncs_before_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    fsync = os.fsync
+    replace = os.replace
+
+    def record_fsync(fd: int) -> None:
+        calls.append("fsync")
+        fsync(fd)
+
+    def record_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        calls.append("replace")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    monkeypatch.setattr(os, "replace", record_replace)
+    export_documents([DOCUMENT_ROW], tmp_path, "parquet")
+    assert calls == ["fsync", "replace"]
+
+
 def test_export_is_deterministic(tmp_path: Path) -> None:
     first = export_documents([DOCUMENT_ROW], tmp_path / "one", "both")
     second = export_documents([DOCUMENT_ROW], tmp_path / "two", "both")
