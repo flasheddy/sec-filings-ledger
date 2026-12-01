@@ -16,6 +16,7 @@ from sec_filings_ledger.ledger import Ledger
 from sec_filings_ledger.pipeline import (
     ExportOptions,
     SyncOptions,
+    UsageError,
     _load_submissions,
     _select_filings,
     _sync_one_cik,
@@ -36,6 +37,22 @@ from tests.conftest import (
 
 TICKER_CIK = "0000320193"
 SECOND_CIK = "0000789019"
+
+
+class RecordingReporter:
+    def __init__(self) -> None:
+        self.infos: list[str] = []
+        self.warnings: list[str] = []
+        self.errors: list[str] = []
+
+    def info(self, message: str) -> None:
+        self.infos.append(message)
+
+    def warning(self, message: str) -> None:
+        self.warnings.append(message)
+
+    def error(self, message: str) -> None:
+        self.errors.append(message)
 
 
 def sync_options(
@@ -171,10 +188,9 @@ def test_metadata_update_is_recorded(tmp_path: Path) -> None:
         assert changes[0]["previous_hash"] != changes[0]["current_hash"]
 
 
-def test_forms_since_and_max_filings_filtering(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_forms_since_and_max_filings_filtering(tmp_path: Path) -> None:
     handler = EdgarHandler({TICKER_CIK: read_fixture_json("submissions_aapl.json")})
+    report = RecordingReporter()
     assert (
         run_sync(
             sync_options(
@@ -184,13 +200,14 @@ def test_forms_since_and_max_filings_filtering(
                 max_filings_per_cik=1,
             ),
             transport=handler.transport(),
+            report=report,
         )
         == 0
     )
     rows = csv_rows(tmp_path / "out" / "documents.csv")
     assert len(rows) == 1
     assert rows[0]["form"] == "8-K"
-    assert "predates oldest filingDate" in capsys.readouterr().err
+    assert any("predates oldest filingDate" in message for message in report.warnings)
 
 
 def test_select_filings_applies_forms_since_and_limit(tmp_path: Path) -> None:
@@ -721,7 +738,8 @@ def test_export_documents_offline(tmp_path: Path) -> None:
 
 
 def test_export_missing_ledger_is_usage_error(tmp_path: Path) -> None:
-    assert run_export(ExportOptions(out_dir=tmp_path / "missing")) == 64
+    with pytest.raises(UsageError, match="ledger not found"):
+        run_export(ExportOptions(out_dir=tmp_path / "missing"))
 
 
 def test_export_unknown_run_id_is_usage_error(tmp_path: Path) -> None:
@@ -732,7 +750,8 @@ def test_export_unknown_run_id_is_usage_error(tmp_path: Path) -> None:
         changed_only=True,
         run_id="20990101T000000Z-deadbeef",
     )
-    assert run_export(options) == 64
+    with pytest.raises(UsageError, match="--run-id does not exist"):
+        run_export(options)
 
 
 def test_export_changed_only_uses_latest_run_by_default(tmp_path: Path) -> None:
@@ -781,23 +800,23 @@ def test_schema_version_mismatch_sync_fails_without_modification(tmp_path: Path)
 def test_ledger_open_without_error_code_exits_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     *,
     command: str,
 ) -> None:
-    def fail_open(path: Path) -> tuple[None, None]:
-        del path
+    def fail_open(path: Path, *, report: RecordingReporter) -> tuple[None, None]:
+        del path, report
         return None, None
 
     monkeypatch.setattr("sec_filings_ledger.pipeline._open_ledger", fail_open)
+    report = RecordingReporter()
     if command == "sync":
-        assert run_sync(sync_options(tmp_path)) == 69
+        assert run_sync(sync_options(tmp_path), report=report) == 69
     else:
         out = tmp_path / "out"
         out.mkdir()
         (out / "ledger.sqlite").touch()
-        assert run_export(ExportOptions(out_dir=out, format="csv")) == 69
-    assert "ledger open failed without an error code" in capsys.readouterr().err
+        assert run_export(ExportOptions(out_dir=out, format="csv"), report=report) == 69
+    assert "ledger open failed without an error code" in report.errors
 
 
 def test_select_exit_code_precedence() -> None:
@@ -817,6 +836,7 @@ def test_sync_rejects_invalid_user_agent_before_side_effects(tmp_path: Path) -> 
         user_agent="not-valid",
         rate_limit=8.0,
     )
-    assert run_sync(options, transport=handler.transport()) == 64
+    with pytest.raises(UsageError, match="User-Agent"):
+        run_sync(options, transport=handler.transport())
     assert not (tmp_path / "out").exists()
     assert handler.requests == []

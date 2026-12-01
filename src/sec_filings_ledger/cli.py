@@ -20,7 +20,25 @@ from sec_filings_ledger.config import (
     resolve_user_agent,
 )
 from sec_filings_ledger.exit_codes import EXIT_EX_USAGE
-from sec_filings_ledger.pipeline import ExportOptions, SyncOptions, run_export, run_sync
+from sec_filings_ledger.pipeline import (
+    ExportOptions,
+    Reporter,
+    SyncOptions,
+    UsageError,
+    run_export,
+    run_sync,
+)
+
+
+class _ConsoleReporter:
+    def info(self, message: str) -> None:
+        print(message)
+
+    def warning(self, message: str) -> None:
+        print(f"warning: {message}", file=sys.stderr)
+
+    def error(self, message: str) -> None:
+        print(f"error: {message}", file=sys.stderr)
 
 
 class _UsageArgumentParser(argparse.ArgumentParser):
@@ -258,6 +276,7 @@ def _collect_ciks(cli_ciks: Sequence[str] | None, watchlist: Path | None) -> tup
 def _run_sync_command(
     args: argparse.Namespace,
     transport: httpx.BaseTransport | None,
+    report: Reporter,
 ) -> int:
     try:
         ciks = _collect_ciks(args.cik, args.watchlist)
@@ -285,10 +304,10 @@ def _run_sync_command(
         export_mode=args.export,
         changed_only=args.changed_only,
     )
-    return run_sync(options, transport=transport)
+    return run_sync(options, transport=transport, report=report)
 
 
-def _run_export_command(args: argparse.Namespace) -> int:
+def _run_export_command(args: argparse.Namespace, report: Reporter) -> int:
     options = ExportOptions(
         out_dir=args.out_dir,
         format=args.format,
@@ -297,7 +316,7 @@ def _run_export_command(args: argparse.Namespace) -> int:
         ciks=tuple(args.cik or ()),
         forms=tuple(args.forms),
     )
-    return run_export(options)
+    return run_export(options, report=report)
 
 
 def main(
@@ -311,10 +330,15 @@ def main(
         args = parser.parse_args(list(argv) if argv is not None else None)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_EX_USAGE
-    if args.command == "sync":
-        return _run_sync_command(args, transport)
-    if args.command == "export":
-        return _run_export_command(args)
+    report = _ConsoleReporter()
+    try:
+        if args.command == "sync":
+            return _run_sync_command(args, transport, report)
+        if args.command == "export":
+            return _run_export_command(args, report)
+    except UsageError as exc:
+        report.error(str(exc))
+        return EXIT_EX_USAGE
     return EXIT_EX_USAGE
 
 

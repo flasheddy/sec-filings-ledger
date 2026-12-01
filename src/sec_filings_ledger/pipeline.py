@@ -5,12 +5,11 @@ from __future__ import annotations
 import contextlib
 import secrets
 import sqlite3
-import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import httpx
 from pydantic import ValidationError
@@ -40,6 +39,38 @@ _EXIT_PRECEDENCE = {
     EXIT_UNAVAILABLE: 3,
     EXIT_EX_USAGE: 4,
 }
+
+
+class UsageError(ValueError):
+    """Raised when pipeline options violate the CLI usage contract."""
+
+
+class Reporter(Protocol):
+    """Receives user-facing run messages without writing to process streams."""
+
+    def info(self, message: str) -> None: ...
+
+    def warning(self, message: str) -> None: ...
+
+    def error(self, message: str) -> None: ...
+
+
+class _NullReporter:
+    def info(self, message: str) -> None:
+        del message
+
+    def warning(self, message: str) -> None:
+        del message
+
+    def error(self, message: str) -> None:
+        del message
+
+
+_NULL_REPORTER: Reporter = _NullReporter()
+
+
+def _reporter(report: Reporter | None) -> Reporter:
+    return _NULL_REPORTER if report is None else report
 
 
 @dataclass(frozen=True)
@@ -123,37 +154,28 @@ def _record_error(
     )
 
 
-def _validate_sync_options(options: SyncOptions) -> tuple[str, ...] | None:
+def _validate_sync_options(options: SyncOptions) -> tuple[str, ...]:
     try:
         validate_user_agent(options.user_agent)
         ciks = tuple(dict.fromkeys(normalize_cik(cik) for cik in options.ciks))
     except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return None
+        raise UsageError(str(exc)) from exc
     if not ciks:
-        print("error: at least one CIK is required", file=sys.stderr)
-        return None
+        raise UsageError("at least one CIK is required")
     if not 1 <= options.max_filings_per_cik <= 1000:
-        print("error: --max-filings-per-cik must be in 1..1000", file=sys.stderr)
-        return None
+        raise UsageError("--max-filings-per-cik must be in 1..1000")
     if not 1 <= options.max_doc_bytes <= 50 * 1024 * 1024:
-        print("error: --max-doc-bytes must be in 1..52428800", file=sys.stderr)
-        return None
+        raise UsageError("--max-doc-bytes must be in 1..52428800")
     if not 1 <= options.max_docs_per_run <= 500:
-        print("error: --max-docs-per-run must be in 1..500", file=sys.stderr)
-        return None
+        raise UsageError("--max-docs-per-run must be in 1..500")
     if not 0.0 < options.rate_limit <= 8.0:
-        print("error: --rate-limit must be in (0.0, 8.0]", file=sys.stderr)
-        return None
+        raise UsageError("--rate-limit must be in (0.0, 8.0]")
     if not 0.0 < options.timeout <= 120.0:
-        print("error: --timeout must be in (0.0, 120.0]", file=sys.stderr)
-        return None
+        raise UsageError("--timeout must be in (0.0, 120.0]")
     if not 0 <= options.max_retries <= 5:
-        print("error: --max-retries must be in 0..5", file=sys.stderr)
-        return None
+        raise UsageError("--max-retries must be in 0..5")
     if options.export_mode not in {"none", "csv", "parquet", "both"}:
-        print("error: --export must be one of none, csv, parquet, both", file=sys.stderr)
-        return None
+        raise UsageError("--export must be one of none, csv, parquet, both")
     return ciks
 
 
@@ -182,20 +204,20 @@ class _FilingCounts:
     updated: int = 0
 
 
-def _open_ledger(path: Path) -> tuple[Ledger | None, int | None]:
+def _open_ledger(path: Path, *, report: Reporter) -> tuple[Ledger | None, int | None]:
     try:
         return Ledger.open(path), None
     except SchemaVersionError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        report.error(str(exc))
         return None, EXIT_SCHEMA_ERROR
     except (OSError, sqlite3.Error) as exc:
-        print(f"error: cannot open ledger: {exc}", file=sys.stderr)
+        report.error(f"cannot open ledger: {exc}")
         return None, EXIT_UNAVAILABLE
 
 
-def _ledger_open_failure(open_error: int | None) -> int:
+def _ledger_open_failure(open_error: int | None, *, report: Reporter) -> int:
     if open_error is None:
-        print("error: ledger open failed without an error code", file=sys.stderr)
+        report.error("ledger open failed without an error code")
         return EXIT_UNAVAILABLE
     return open_error
 
@@ -204,22 +226,22 @@ def run_sync(
     options: SyncOptions,
     *,
     transport: httpx.BaseTransport | None = None,
+    report: Reporter | None = None,
 ) -> int:
     """Sync the watchlist into SQLite, optionally fetch documents, and export."""
+    reporter = _reporter(report)
     ciks = _validate_sync_options(options)
-    if ciks is None:
-        return EXIT_EX_USAGE
 
     out_dir = options.out_dir
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        print(f"error: cannot create output directory: {exc}", file=sys.stderr)
+        reporter.error(f"cannot create output directory: {exc}")
         return EXIT_UNAVAILABLE
 
-    ledger, open_error = _open_ledger(out_dir / "ledger.sqlite")
+    ledger, open_error = _open_ledger(out_dir / "ledger.sqlite", report=reporter)
     if ledger is None:
-        return _ledger_open_failure(open_error)
+        return _ledger_open_failure(open_error, report=reporter)
 
     try:
         return _sync_with_ledger(
@@ -227,9 +249,10 @@ def run_sync(
             ciks=ciks,
             ledger=ledger,
             transport=transport,
+            report=reporter,
         )
     except (OSError, sqlite3.Error) as exc:
-        print(f"error: fatal ledger/filesystem failure: {exc}", file=sys.stderr)
+        reporter.error(f"fatal ledger/filesystem failure: {exc}")
         return EXIT_UNAVAILABLE
     finally:
         ledger.close()
@@ -241,6 +264,7 @@ def _sync_with_ledger(
     ciks: tuple[str, ...],
     ledger: Ledger,
     transport: httpx.BaseTransport | None,
+    report: Reporter,
 ) -> int:
     started = _utcnow()
     run_id = _make_run_id(started)
@@ -255,19 +279,21 @@ def _sync_with_ledger(
         max_doc_bytes=options.max_doc_bytes,
         transport=transport,
     ) as client:
-        _sync_ciks(client, ledger, options, ciks=ciks, run_id=run_id, state=state)
+        _sync_ciks(client, ledger, options, ciks=ciks, run_id=run_id, state=state, report=report)
         if options.fetch_docs and state.synced_ciks:
             _fetch_documents(client, ledger, options, run_id=run_id, state=state)
 
     error_count = ledger.count_run_errors(run_id)
     _finish_run(ledger, run_id=run_id, state=state, error_count=error_count)
-    print(
+    report.info(
         f"run {run_id}: {len(state.synced_ciks)}/{len(ciks)} CIKs synced, "
         f"{state.filings_seen} filings seen, {state.filings_added} added, "
         f"{state.filings_updated} updated, {state.docs_fetched} docs fetched, "
         f"{error_count} errors"
     )
-    return _sync_exit_code(options, ledger, run_id=run_id, state=state, error_count=error_count)
+    return _sync_exit_code(
+        options, ledger, run_id=run_id, state=state, error_count=error_count, report=report
+    )
 
 
 def _finish_run(ledger: Ledger, *, run_id: str, state: _SyncState, error_count: int) -> None:
@@ -297,6 +323,7 @@ def _sync_exit_code(
     run_id: str,
     state: _SyncState,
     error_count: int,
+    report: Reporter,
 ) -> int:
     if not state.synced_ciks:
         failure_codes = [EXIT_SCHEMA_ERROR]
@@ -306,10 +333,10 @@ def _sync_exit_code(
     try:
         exported_paths = _export_after_sync(options, ledger=ledger, run_id=run_id)
     except Exception as exc:  # noqa: BLE001 - export failures map to unavailable
-        print(f"error: export failed: {exc}", file=sys.stderr)
+        report.error(f"export failed: {exc}")
         return select_exit_code([EXIT_UNAVAILABLE])
     if exported_paths:
-        print("exported: " + ", ".join(str(path) for path in exported_paths))
+        report.info("exported: " + ", ".join(str(path) for path in exported_paths))
     if options.changed_only:
         return select_exit_code([EXIT_SUCCESS])
     total_rows = ledger.count_all_documents()
@@ -327,9 +354,10 @@ def _sync_ciks(
     ciks: tuple[str, ...],
     run_id: str,
     state: _SyncState,
+    report: Reporter,
 ) -> None:
     for cik in ciks:
-        result = _sync_one_cik(client, ledger, options, cik=cik, run_id=run_id)
+        result = _sync_one_cik(client, ledger, options, cik=cik, run_id=run_id, report=report)
         state.filings_seen += result.filings_seen
         state.filings_added += result.filings_added
         state.filings_updated += result.filings_updated
@@ -407,6 +435,7 @@ def _sync_one_cik(
     *,
     cik: str,
     run_id: str,
+    report: Reporter | None = None,
 ) -> _CikSyncResult:
     submissions, failure_kind = _load_submissions(client, ledger, cik=cik, run_id=run_id)
     if submissions is None:
@@ -416,7 +445,7 @@ def _sync_one_cik(
     try:
         seen_at = _isoformat(_utcnow())
         _upsert_entity(ledger, submissions, seen_at=seen_at)
-        records = _select_filings(submissions, options)
+        records = _select_filings(submissions, options, report=report)
         _upsert_filings(ledger, records, run_id=run_id, seen_at=seen_at, counts=counts)
     except Exception as exc:  # noqa: BLE001 - isolate per-CIK ledger failures
         _record_error(
@@ -455,15 +484,19 @@ def _upsert_entity(ledger: Ledger, submissions: SubmissionsResponse, *, seen_at:
     )
 
 
-def _select_filings(submissions: SubmissionsResponse, options: SyncOptions) -> list[FilingMetadata]:
+def _select_filings(
+    submissions: SubmissionsResponse,
+    options: SyncOptions,
+    *,
+    report: Reporter | None = None,
+) -> list[FilingMetadata]:
     records = submissions.filing_metadata()
     filing_dates = [record.filing_date for record in records]
     if options.since is not None and filing_dates and options.since < min(filing_dates):
-        print(
-            f"warning: --since {options.since} predates oldest filingDate "
+        _reporter(report).warning(
+            f"--since {options.since} predates oldest filingDate "
             f"{min(filing_dates)} for CIK {submissions.cik}; "
-            "historical filings are not traversed",
-            file=sys.stderr,
+            "historical filings are not traversed"
         )
     if options.forms:
         forms = {form.upper() for form in options.forms}
@@ -566,14 +599,11 @@ def _export_after_sync(options: SyncOptions, *, ledger: Ledger, run_id: str) -> 
     return export_documents(rows, options.out_dir, mode)
 
 
-def _validate_export_options(options: ExportOptions) -> int | None:
+def _validate_export_options(options: ExportOptions) -> None:
     if options.format not in {"csv", "parquet", "both"}:
-        print("error: --format must be one of csv, parquet, both", file=sys.stderr)
-        return select_exit_code([EXIT_EX_USAGE])
+        raise UsageError("--format must be one of csv, parquet, both")
     if options.run_id is not None and not options.changed_only:
-        print("error: --run-id is only valid with --changed-only", file=sys.stderr)
-        return select_exit_code([EXIT_EX_USAGE])
-    return None
+        raise UsageError("--run-id is only valid with --changed-only")
 
 
 def _export_changed_rows(
@@ -582,18 +612,18 @@ def _export_changed_rows(
     *,
     mode: FileMode,
     ciks: tuple[str, ...],
+    report: Reporter,
 ) -> int:
     run_id = options.run_id if options.run_id is not None else ledger.latest_run_id()
     if run_id is None or not ledger.run_exists(run_id):
-        print("error: --run-id does not exist in runs", file=sys.stderr)
-        return select_exit_code([EXIT_EX_USAGE])
+        raise UsageError("--run-id does not exist in runs")
     rows = ledger.fetch_change_rows(
         run_id=run_id,
         ciks=ciks,
         forms=tuple(form.upper() for form in options.forms),
     )
     paths = export_changes(rows, options.out_dir, mode)
-    print("exported: " + ", ".join(str(path) for path in paths))
+    report.info("exported: " + ", ".join(str(path) for path in paths))
     return select_exit_code([EXIT_SUCCESS])
 
 
@@ -603,45 +633,45 @@ def _export_document_rows(
     *,
     mode: FileMode,
     ciks: tuple[str, ...],
+    report: Reporter,
 ) -> int:
     rows = ledger.fetch_document_rows(
         ciks=ciks,
         forms=tuple(form.upper() for form in options.forms),
     )
     paths = export_documents(rows, options.out_dir, mode)
-    print("exported: " + ", ".join(str(path) for path in paths))
+    report.info("exported: " + ", ".join(str(path) for path in paths))
     if not rows:
         return select_exit_code([EXIT_EMPTY_BATCH])
     return select_exit_code([EXIT_SUCCESS])
 
 
-def run_export(options: ExportOptions) -> int:
+def run_export(options: ExportOptions, *, report: Reporter | None = None) -> int:
     """Export snapshots or deltas from an existing ledger without network access."""
-    validation = _validate_export_options(options)
-    if validation is not None:
-        return validation
+    reporter = _reporter(report)
+    _validate_export_options(options)
     try:
         ciks = tuple(dict.fromkeys(normalize_cik(cik) for cik in options.ciks))
     except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return select_exit_code([EXIT_EX_USAGE])
+        raise UsageError(str(exc)) from exc
 
     ledger_path = options.out_dir / "ledger.sqlite"
     if not ledger_path.is_file():
-        print(f"error: ledger not found: {ledger_path}", file=sys.stderr)
-        return select_exit_code([EXIT_EX_USAGE])
+        raise UsageError(f"ledger not found: {ledger_path}")
 
-    ledger, open_error = _open_ledger(ledger_path)
+    ledger, open_error = _open_ledger(ledger_path, report=reporter)
     if ledger is None:
-        return _ledger_open_failure(open_error)
+        return _ledger_open_failure(open_error, report=reporter)
 
     try:
         mode: FileMode = cast(FileMode, options.format)
         if options.changed_only:
-            return _export_changed_rows(options, ledger, mode=mode, ciks=ciks)
-        return _export_document_rows(options, ledger, mode=mode, ciks=ciks)
+            return _export_changed_rows(options, ledger, mode=mode, ciks=ciks, report=reporter)
+        return _export_document_rows(options, ledger, mode=mode, ciks=ciks, report=reporter)
+    except UsageError:
+        raise
     except Exception as exc:  # noqa: BLE001 - export failures map to unavailable
-        print(f"error: export failed: {exc}", file=sys.stderr)
+        reporter.error(f"export failed: {exc}")
         return select_exit_code([EXIT_UNAVAILABLE])
     finally:
         ledger.close()
@@ -649,7 +679,9 @@ def run_export(options: ExportOptions) -> int:
 
 __all__ = [
     "ExportOptions",
+    "Reporter",
     "SyncOptions",
+    "UsageError",
     "run_export",
     "run_sync",
     "select_exit_code",
