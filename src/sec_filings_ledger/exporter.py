@@ -23,7 +23,13 @@ def export_documents(
     mode: FileMode,
 ) -> list[Path]:
     """Export the full document snapshot to one or both formats."""
-    return _write_dataset(rows, out_dir, "documents", DOCUMENTS_SCHEMA, mode)
+    return _write_dataset(
+        rows,
+        out_dir=out_dir,
+        stem="documents",
+        schema=DOCUMENTS_SCHEMA,
+        mode=mode,
+    )
 
 
 def export_changes(
@@ -32,11 +38,18 @@ def export_changes(
     mode: FileMode,
 ) -> list[Path]:
     """Export the per-run change delta to one or both formats."""
-    return _write_dataset(rows, out_dir, "changes", CHANGES_SCHEMA, mode)
+    return _write_dataset(
+        rows,
+        out_dir=out_dir,
+        stem="changes",
+        schema=CHANGES_SCHEMA,
+        mode=mode,
+    )
 
 
 def _write_dataset(
     rows: Sequence[Mapping[str, Any]],
+    *,
     out_dir: Path,
     stem: str,
     schema: pa.Schema,
@@ -72,7 +85,7 @@ def _write_csv(
                 )
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, destination)
+        temp_path.replace(destination)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
@@ -104,7 +117,7 @@ def _write_parquet(
     temp_path = destination.parent / f".{destination.name}.tmp.{uuid.uuid4().hex}"
     try:
         pq.write_table(table, temp_path)  # pyright: ignore[reportUnknownMemberType]
-        os.replace(temp_path, destination)
+        temp_path.replace(destination)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise

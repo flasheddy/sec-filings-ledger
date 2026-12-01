@@ -156,7 +156,7 @@ def test_export_is_deterministic(tmp_path: Path) -> None:
 
 
 def test_unknown_mode_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unsupported export mode"):
         export_documents([DOCUMENT_ROW], tmp_path, cast(FileMode, "xlsx"))
 
 

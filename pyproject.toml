@@ -34,12 +34,45 @@ target-version = "py312"
 extend-exclude = ["proposal", "out"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+preview = true
+explicit-preview-rules = true
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "BLE",
+    "C4",
+    "C90",
+    "DTZ",
+    "PERF",
+    "PIE",
+    "PLR0917",
+    "PLR1702",
+    "PT",
+    "PTH",
+    "SIM",
+    "RUF",
+]
+
+[tool.ruff.lint.pylint]
+max-nested-blocks = 4
+max-positional-args = 3
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.basedpyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
+failOnWarnings = true
+enableTypeIgnoreComments = false
 include = ["src", "tests"]
+executionEnvironments = [
+    { root = "tests", extraPaths = ["src", "."], reportPrivateUsage = "none" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

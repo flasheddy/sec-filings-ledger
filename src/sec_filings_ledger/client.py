@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, BinaryIO, Literal, cast
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
@@ -52,6 +52,7 @@ SEC_ERROR_MARKERS = (
 )
 CIK_INPUT_RE = re.compile(r"^[0-9]{1,10}$")
 SNIFF_BYTES = 4096
+ChunkHandler = Callable[[bytes], None]
 
 
 def _normalize_client_cik(cik: str) -> str:
@@ -100,20 +101,46 @@ class DocumentResult:
     size: int
 
 
-def validate_url(url: str, *, kind: Literal["submissions", "document"]) -> str:
-    """Validate one EDGAR URL against scheme, host, port, and path rules."""
+class _DocumentCapture:
+    """Mutable document state reset for every successful response attempt."""
+
+    def __init__(self, handle: BinaryIO) -> None:
+        self._handle = handle
+        self.digest = hashlib.sha256()
+        self.size = 0
+        self.head = bytearray()
+
+    def reset(self) -> None:
+        self._handle.seek(0)
+        self._handle.truncate(0)
+        self.digest = hashlib.sha256()
+        self.size = 0
+        self.head.clear()
+
+    def write(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        if len(self.head) < SNIFF_BYTES:
+            self.head.extend(chunk[: SNIFF_BYTES - len(self.head)])
+        self.digest.update(chunk)
+        self._handle.write(chunk)
+
+
+def _reject_path_traversal(path: str) -> None:
+    if "\\" in path or ".." in path.split("/"):
+        raise UrlNotAllowedError("URL paths must not traverse directories")
+
+
+def _parse_https_url(url: str) -> httpx.URL:
     try:
         raw_path = unquote(urlsplit(url).path)
     except ValueError as exc:
         raise UrlNotAllowedError(f"invalid URL: {url}") from exc
-    if "\\" in raw_path or ".." in raw_path.split("/"):
-        raise UrlNotAllowedError("URL paths must not traverse directories")
+    _reject_path_traversal(raw_path)
     try:
         parsed = httpx.URL(url)
         port = parsed.port
     except (httpx.InvalidURL, ValueError) as exc:
         raise UrlNotAllowedError(f"invalid URL: {url}") from exc
-
     if parsed.scheme != "https":
         raise UrlNotAllowedError("only https URLs are allowed")
     if parsed.userinfo:
@@ -122,20 +149,37 @@ def validate_url(url: str, *, kind: Literal["submissions", "document"]) -> str:
         raise UrlNotAllowedError("URLs must not contain fragments")
     if port not in (None, 443):
         raise UrlNotAllowedError("only the default https port is allowed")
-    path = unquote(parsed.path)
-    if "\\" in path or ".." in path.split("/"):
-        raise UrlNotAllowedError("URL paths must not traverse directories")
+    return parsed
 
+
+def _decoded_path(parsed: httpx.URL) -> str:
+    path = unquote(parsed.path)
+    _reject_path_traversal(path)
+    return path
+
+
+def _validate_submissions_url(parsed: httpx.URL, path: str) -> None:
+    if parsed.host != SUBMISSIONS_HOST:
+        raise UrlNotAllowedError(f"submissions host must be {SUBMISSIONS_HOST}")
+    if not re.fullmatch(r"/submissions/CIK[0-9]{10}\.json", path):
+        raise UrlNotAllowedError("submissions URL must target a CIK submissions JSON file")
+
+
+def _validate_document_url(parsed: httpx.URL, path: str) -> None:
+    if parsed.host != DOCUMENT_HOST:
+        raise UrlNotAllowedError(f"document host must be {DOCUMENT_HOST}")
+    if not path.startswith(ARCHIVE_PREFIX):
+        raise UrlNotAllowedError("document URL must be under the EDGAR archive path")
+
+
+def validate_url(url: str, *, kind: Literal["submissions", "document"]) -> str:
+    """Validate one EDGAR URL against scheme, host, port, and path rules."""
+    parsed = _parse_https_url(url)
+    path = _decoded_path(parsed)
     if kind == "submissions":
-        if parsed.host != SUBMISSIONS_HOST:
-            raise UrlNotAllowedError(f"submissions host must be {SUBMISSIONS_HOST}")
-        if not re.fullmatch(r"/submissions/CIK[0-9]{10}\.json", path):
-            raise UrlNotAllowedError("submissions URL must target a CIK submissions JSON file")
+        _validate_submissions_url(parsed, path)
     elif kind == "document":
-        if parsed.host != DOCUMENT_HOST:
-            raise UrlNotAllowedError(f"document host must be {DOCUMENT_HOST}")
-        if not path.startswith(ARCHIVE_PREFIX):
-            raise UrlNotAllowedError("document URL must be under the EDGAR archive path")
+        _validate_document_url(parsed, path)
     else:
         raise UrlNotAllowedError(f"unsupported URL kind: {kind}")
     return url
@@ -239,8 +283,144 @@ class EdgarClient:
             raise ContentValidationError("submissions body must be a JSON object")
         return cast(dict[str, Any], payload)
 
+    def _redirect_target(
+        self,
+        response: httpx.Response,
+        current_url: str,
+        *,
+        hop: int,
+        kind: Literal["submissions", "document"],
+    ) -> str | None:
+        location = response.headers.get("location")
+        if response.status_code not in REDIRECT_STATUSES or not location:
+            return None
+        if hop >= MAX_REDIRECTS:
+            raise RedirectError("too many redirects")
+        target = urljoin(current_url, location)
+        validate_url(target, kind=kind)
+        return target
+
+    def _status_allows_body(
+        self,
+        response: httpx.Response,
+        current_url: str,
+        *,
+        attempt: int,
+    ) -> bool:
+        status = response.status_code
+        if status in RETRYABLE_STATUSES:
+            if attempt < self._max_retries:
+                self._sleep(self._retry_delay(response, attempt))
+                return False
+            raise HttpStatusError(status, current_url)
+        if status >= 400:
+            raise HttpStatusError(status, current_url)
+        return True
+
+    def _handle_transport_error(
+        self,
+        exc: httpx.TransportError,
+        current_url: str,
+        *,
+        attempt: int,
+    ) -> None:
+        if attempt < self._max_retries:
+            self._sleep(self._retry_delay(None, attempt))
+            return
+        raise TransportFailure(f"transport failure after retries for {current_url}") from exc
+
+    def _check_content_length(
+        self,
+        response: httpx.Response,
+        *,
+        max_bytes: int,
+        message: str,
+    ) -> None:
+        declared = _declared_content_length(response)
+        if declared is not None and declared > max_bytes:
+            raise ResponseTooLargeError(message)
+
+    def _stream_response(
+        self,
+        url: str,
+        *,
+        kind: Literal["submissions", "document"],
+        max_bytes: int,
+        accept: str,
+        size_error: str,
+        body_error: str,
+        on_chunk: ChunkHandler,
+        on_response: Callable[[], None] | None = None,
+    ) -> httpx.Headers:
+        """Stream one response while applying redirect, retry, and size policy."""
+        current_url = url
+        hop = 0
+        while True:
+            validate_url(current_url, kind=kind)
+            redirect_target: str | None = None
+            for attempt in range(self._max_retries + 1):
+                self._limiter.wait()
+                try:
+                    request = self._client.build_request(
+                        "GET", current_url, headers={"Accept": accept}
+                    )
+                    response = self._client.send(request, stream=True, follow_redirects=False)
+                except httpx.TransportError as exc:
+                    self._handle_transport_error(exc, current_url, attempt=attempt)
+                    continue
+                try:
+                    redirect_target = self._redirect_target(
+                        response, current_url, hop=hop, kind=kind
+                    )
+                    if redirect_target is not None:
+                        current_url = redirect_target
+                        hop += 1
+                        break
+                    if not self._status_allows_body(response, current_url, attempt=attempt):
+                        continue
+                    self._check_content_length(response, max_bytes=max_bytes, message=size_error)
+                    if on_response is not None:
+                        on_response()
+                    _consume_body(
+                        response,
+                        max_bytes=max_bytes,
+                        message=body_error,
+                        on_chunk=on_chunk,
+                    )
+                    return response.headers
+                except httpx.TransportError as exc:
+                    self._handle_transport_error(exc, current_url, attempt=attempt)
+                finally:
+                    response.close()
+            if redirect_target is None:
+                raise AssertionError("unreachable request state")
+
+    def _download_document(self, url: str, temp_path: Path) -> tuple[str, int, str, bytes]:
+        """Stream one document into a temp file and return its metadata."""
+        with temp_path.open("wb") as handle:
+            capture = _DocumentCapture(handle)
+            headers = self._stream_response(
+                url,
+                kind="document",
+                max_bytes=self._max_doc_bytes,
+                accept="*/*",
+                size_error="document Content-Length exceeds the byte cap",
+                body_error="document body exceeds the byte cap",
+                on_chunk=capture.write,
+                on_response=capture.reset,
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        return (
+            headers.get("content-type", ""),
+            capture.size,
+            capture.digest.hexdigest(),
+            bytes(capture.head),
+        )
+
     def fetch_document(
         self,
+        *,
         cik: str,
         accession_number: str,
         primary_document: str,
@@ -250,102 +430,26 @@ class EdgarClient:
         cik = _normalize_client_cik(cik)
         validate_primary_document(primary_document)
         url = build_archive_url(cik, accession_number, primary_document)
-        destination = document_local_path(out_dir, cik, accession_number, primary_document)
+        destination = document_local_path(
+            out_dir,
+            cik=cik,
+            accession_number=accession_number,
+            primary_document=primary_document,
+        )
         destination.parent.mkdir(parents=True, exist_ok=True)
         temp_path = destination.parent / f".{destination.name}.tmp.{uuid.uuid4().hex}"
-        digest = hashlib.sha256()
-        size = 0
-        head = bytearray()
-        content_type = ""
         try:
-            with temp_path.open("wb") as handle:
-                current_url = url
-                hop = 0
-                while True:
-                    validate_url(current_url, kind="document")
-                    redirected = False
-                    for attempt in range(self._max_retries + 1):
-                        self._limiter.wait()
-                        try:
-                            with self._client.stream(
-                                "GET",
-                                current_url,
-                                headers={"Accept": "*/*"},
-                                follow_redirects=False,
-                            ) as response:
-                                status = response.status_code
-                                location = response.headers.get("location")
-                                if status in REDIRECT_STATUSES and location:
-                                    if hop >= MAX_REDIRECTS:
-                                        raise RedirectError("too many redirects")
-                                    current_url = urljoin(current_url, location)
-                                    validate_url(current_url, kind="document")
-                                    hop += 1
-                                    redirected = True
-                                    break
-                                if status in RETRYABLE_STATUSES:
-                                    if attempt < self._max_retries:
-                                        self._sleep(self._retry_delay(response, attempt))
-                                        continue
-                                    raise HttpStatusError(status, current_url)
-                                if status >= 400:
-                                    raise HttpStatusError(status, current_url)
-                                content_length = response.headers.get("content-length")
-                                if content_length is not None:
-                                    try:
-                                        declared = int(content_length)
-                                    except ValueError as exc:
-                                        raise ContentValidationError(
-                                            "invalid Content-Length header"
-                                        ) from exc
-                                    if declared > self._max_doc_bytes:
-                                        raise ResponseTooLargeError(
-                                            "document Content-Length exceeds the byte cap"
-                                        )
-                                handle.seek(0)
-                                handle.truncate(0)
-                                digest = hashlib.sha256()
-                                size = 0
-                                head.clear()
-                                content_type = response.headers.get("content-type", "")
-                                for chunk in response.iter_bytes():
-                                    size += len(chunk)
-                                    if size > self._max_doc_bytes:
-                                        raise ResponseTooLargeError(
-                                            "document body exceeds the byte cap"
-                                        )
-                                    if len(head) < SNIFF_BYTES:
-                                        head.extend(chunk[: SNIFF_BYTES - len(head)])
-                                    digest.update(chunk)
-                                    handle.write(chunk)
-                                redirected = False
-                                break
-                        except httpx.TransportError as exc:
-                            if attempt < self._max_retries:
-                                self._sleep(self._retry_delay(None, attempt))
-                                continue
-                            raise TransportFailure(
-                                f"transport failure after retries for {current_url}"
-                            ) from exc
-                    if redirected:
-                        continue
-                    break
-                handle.flush()
-                os.fsync(handle.fileno())
+            content_type, size, sha256, head = self._download_document(url, temp_path)
             validate_document_payload(
-                bytes(head),
+                head,
                 content_type=content_type,
                 filename=destination.name,
             )
-            os.replace(temp_path, destination)
+            temp_path.replace(destination)
         except BaseException:
             temp_path.unlink(missing_ok=True)
             raise
-        return DocumentResult(
-            path=destination,
-            sha256=digest.hexdigest(),
-            size=size,
-        )
+        return DocumentResult(path=destination, sha256=sha256, size=size)
 
     def _get_bytes(
         self,
@@ -355,67 +459,18 @@ class EdgarClient:
         max_bytes: int,
         accept: str,
     ) -> tuple[bytes, httpx.Headers]:
-        current_url = url
-        hop = 0
-        while True:
-            validate_url(current_url, kind=kind)
-            redirected = False
-            for attempt in range(self._max_retries + 1):
-                self._limiter.wait()
-                try:
-                    with self._client.stream(
-                        "GET",
-                        current_url,
-                        headers={"Accept": accept},
-                        follow_redirects=False,
-                    ) as response:
-                        status = response.status_code
-                        location = response.headers.get("location")
-                        if status in REDIRECT_STATUSES and location:
-                            if hop >= MAX_REDIRECTS:
-                                raise RedirectError("too many redirects")
-                            current_url = urljoin(current_url, location)
-                            validate_url(current_url, kind=kind)
-                            hop += 1
-                            redirected = True
-                            break
-                        if status in RETRYABLE_STATUSES:
-                            if attempt < self._max_retries:
-                                self._sleep(self._retry_delay(response, attempt))
-                                continue
-                            raise HttpStatusError(status, current_url)
-                        if status >= 400:
-                            raise HttpStatusError(status, current_url)
-                        content_length = response.headers.get("content-length")
-                        if content_length is not None:
-                            try:
-                                declared = int(content_length)
-                            except ValueError as exc:
-                                raise ContentValidationError(
-                                    "invalid Content-Length header"
-                                ) from exc
-                            if declared > max_bytes:
-                                raise ResponseTooLargeError(
-                                    "response Content-Length exceeds the byte cap"
-                                )
-                        chunks: list[bytes] = []
-                        total = 0
-                        for chunk in response.iter_bytes():
-                            total += len(chunk)
-                            if total > max_bytes:
-                                raise ResponseTooLargeError("response body exceeds the byte cap")
-                            chunks.append(chunk)
-                        return b"".join(chunks), response.headers
-                except httpx.TransportError as exc:
-                    if attempt < self._max_retries:
-                        self._sleep(self._retry_delay(None, attempt))
-                        continue
-                    raise TransportFailure(
-                        f"transport failure after retries for {current_url}"
-                    ) from exc
-            if redirected:
-                continue
-            raise AssertionError("unreachable request state")
+        chunks: list[bytes] = []
+        headers = self._stream_response(
+            url,
+            kind=kind,
+            max_bytes=max_bytes,
+            accept=accept,
+            size_error="response Content-Length exceeds the byte cap",
+            body_error="response body exceeds the byte cap",
+            on_chunk=chunks.append,
+            on_response=chunks.clear,
+        )
+        return b"".join(chunks), headers
 
     def _retry_delay(self, response: httpx.Response | None, attempt: int) -> float:
         if response is not None:
@@ -426,6 +481,31 @@ class EdgarClient:
                 except ValueError:
                     pass
         return min(float(2**attempt), MAX_RETRY_AFTER_SECONDS)
+
+
+def _declared_content_length(response: httpx.Response) -> int | None:
+    raw = response.headers.get("content-length")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ContentValidationError("invalid Content-Length header") from exc
+
+
+def _consume_body(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    message: str,
+    on_chunk: ChunkHandler,
+) -> None:
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ResponseTooLargeError(message)
+        on_chunk(chunk)
 
 
 def validate_document_payload(head: bytes, *, content_type: str, filename: str) -> None:

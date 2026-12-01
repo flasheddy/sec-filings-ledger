@@ -11,14 +11,19 @@ from typing import Any
 import httpx
 import pytest
 
+from sec_filings_ledger.client import EdgarClient
 from sec_filings_ledger.ledger import Ledger
 from sec_filings_ledger.pipeline import (
     ExportOptions,
     SyncOptions,
+    _load_submissions,
+    _select_filings,
+    _sync_one_cik,
     run_export,
     run_sync,
     select_exit_code,
 )
+from sec_filings_ledger.schemas import SubmissionsResponse
 from tests.conftest import (
     FIXTURE_DIR,
     VALID_USER_AGENT,
@@ -186,6 +191,79 @@ def test_forms_since_and_max_filings_filtering(
     assert len(rows) == 1
     assert rows[0]["form"] == "8-K"
     assert "predates oldest filingDate" in capsys.readouterr().err
+
+
+def test_select_filings_applies_forms_since_and_limit(tmp_path: Path) -> None:
+    payload = make_payload(
+        [
+            make_filing("0000000001-26-000001", form="8-K", filing_date="2026-11-20"),
+            make_filing("0000000001-26-000002", form="10-Q", filing_date="2026-11-19"),
+            make_filing("0000000001-26-000003", form="8-K", filing_date="2026-10-01"),
+        ]
+    )
+    submissions = SubmissionsResponse.model_validate(payload)
+    options = sync_options(
+        tmp_path,
+        forms=("8-K",),
+        since="2026-11-01",
+        max_filings_per_cik=1,
+    )
+    records = _select_filings(submissions, options)
+    assert [record.accession_number for record in records] == ["0000000001-26-000001"]
+
+
+def test_sync_one_cik_persists_entity_and_filing_counts(tmp_path: Path) -> None:
+    payload = make_payload(
+        [
+            make_filing("0000000001-26-000001", filing_date="2026-11-20"),
+            make_filing("0000000001-26-000002", filing_date="2026-11-19"),
+        ]
+    )
+    handler = EdgarHandler({TICKER_CIK: payload})
+    with Ledger.open(tmp_path / "out" / "ledger.sqlite") as ledger:
+        ledger.create_run("run-1", started_at="2026-11-20T00:00:00Z", watchlist_count=1)
+        with EdgarClient(
+            VALID_USER_AGENT,
+            transport=handler.transport(),
+            rate_limit=8.0,
+        ) as client:
+            result = _sync_one_cik(
+                client,
+                ledger,
+                sync_options(tmp_path),
+                cik=TICKER_CIK,
+                run_id="run-1",
+            )
+        assert result.cik == TICKER_CIK
+        assert result.failure_kind is None
+        assert result.filings_seen == 2
+        assert result.filings_added == 2
+        assert result.filings_updated == 0
+        entity = ledger.connection.execute("SELECT * FROM entities").fetchone()
+        assert entity["company_name"] == "Apple Inc."
+        assert ledger.count_all_documents() == 2
+
+
+def test_load_submissions_records_schema_failure(tmp_path: Path) -> None:
+    handler = EdgarHandler({TICKER_CIK: b"not json"})
+    with Ledger.open(tmp_path / "out" / "ledger.sqlite") as ledger:
+        ledger.create_run("run-1", started_at="2026-11-20T00:00:00Z", watchlist_count=1)
+        with EdgarClient(
+            VALID_USER_AGENT,
+            transport=handler.transport(),
+            rate_limit=8.0,
+        ) as client:
+            submissions, failure_kind = _load_submissions(
+                client,
+                ledger,
+                cik=TICKER_CIK,
+                run_id="run-1",
+            )
+        assert submissions is None
+        assert failure_kind == "schema"
+        error = ledger.connection.execute("SELECT * FROM run_errors").fetchone()
+        assert error["stage"] == "validate_submissions"
+        assert error["error_type"] == "ContentValidationError"
 
 
 def test_document_fetch_global_cap_and_skipped_limit(tmp_path: Path) -> None:

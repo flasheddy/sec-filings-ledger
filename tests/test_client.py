@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -41,6 +42,20 @@ class FakeClock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
+
+
+class FlakyStream(httpx.SyncByteStream):
+    def __init__(self, chunks: tuple[bytes, ...], *, fail_after: int) -> None:
+        self._chunks = chunks
+        self._fail_after = fail_after
+        self._served = 0
+
+    def __iter__(self) -> Iterator[bytes]:
+        for chunk in self._chunks:
+            if self._served >= self._fail_after:
+                raise httpx.ReadError("simulated mid-stream failure")
+            self._served += 1
+            yield chunk
 
 
 def make_client(
@@ -233,6 +248,31 @@ def test_exponential_backoff_on_transient_status() -> None:
     assert {1.0, 2.0}.issubset(set(clock.sleeps))
 
 
+def test_fetch_submissions_retries_mid_stream_without_duplicating_body() -> None:
+    body = b'{"ok": true}'
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                stream=FlakyStream((b'{"ok":', b" true}"), fail_after=1),
+                headers={"Content-Type": "application/json"},
+            )
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    client = make_client(httpx.MockTransport(handler), max_retries=1)
+    with client:
+        assert client.fetch_submissions("0000320193") == {"ok": True}
+    assert calls == 2
+
+
 def test_transport_error_is_retried_then_succeeds() -> None:
     clock = FakeClock()
     calls = 0
@@ -321,6 +361,77 @@ def test_redirect_limit_is_enforced() -> None:
         client.fetch_submissions("0000320193")
 
 
+def test_stream_response_captures_allowlisted_body_and_headers() -> None:
+    body = b'{"ok": true}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    chunks: list[bytes] = []
+    client = make_client(httpx.MockTransport(handler))
+    with client:
+        headers = client._stream_response(
+            SUBMISSIONS_URL,
+            kind="submissions",
+            max_bytes=1024,
+            accept="application/json",
+            size_error="response Content-Length exceeds the byte cap",
+            body_error="response body exceeds the byte cap",
+            on_chunk=chunks.append,
+        )
+    assert headers["content-type"] == "application/json"
+    assert b"".join(chunks) == body
+
+
+def test_stream_response_honors_declared_length_cap() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            content=b"x",
+            headers={"Content-Length": "100"},
+        )
+
+    chunks: list[bytes] = []
+    client = make_client(httpx.MockTransport(handler))
+    with client, pytest.raises(ResponseTooLargeError, match="Content-Length"):
+        client._stream_response(
+            SUBMISSIONS_URL,
+            kind="submissions",
+            max_bytes=10,
+            accept="application/json",
+            size_error="response Content-Length exceeds the byte cap",
+            body_error="response body exceeds the byte cap",
+            on_chunk=chunks.append,
+        )
+    assert chunks == []
+
+
+def test_stream_response_rejects_body_overflow() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content=b"abcdef")
+
+    chunks: list[bytes] = []
+    client = make_client(httpx.MockTransport(handler))
+    with client, pytest.raises(ResponseTooLargeError, match="byte cap"):
+        client._stream_response(
+            SUBMISSIONS_URL,
+            kind="submissions",
+            max_bytes=3,
+            accept="application/json",
+            size_error="response Content-Length exceeds the byte cap",
+            body_error="response body exceeds the byte cap",
+            on_chunk=chunks.append,
+        )
+    assert chunks == []
+
+
 def test_document_download_uses_basename_and_reads_bytes(tmp_path: Path) -> None:
     body = (Path(__file__).parent / "fixtures" / "form4_primary.xml").read_bytes()
 
@@ -335,10 +446,10 @@ def test_document_download_uses_basename_and_reads_bytes(tmp_path: Path) -> None
     client = make_client(httpx.MockTransport(handler))
     with client:
         result = client.fetch_document(
-            "0000320193",
-            "0001140361-26-045775",
-            "xslF345X05/form4.xml",
-            tmp_path,
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="xslF345X05/form4.xml",
+            out_dir=tmp_path,
         )
     expected = tmp_path / "docs" / "0000320193" / "0001140361-26-045775" / "form4.xml"
     assert result.path == expected
@@ -346,6 +457,40 @@ def test_document_download_uses_basename_and_reads_bytes(tmp_path: Path) -> None
     assert result.sha256 == hashlib.sha256(body).hexdigest()
     assert expected.read_bytes() == body
     assert list(expected.parent.iterdir()) == [expected]
+
+
+def test_document_download_retries_mid_stream_without_duplicating_bytes(tmp_path: Path) -> None:
+    body = b"<html>complete</html>"
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                stream=FlakyStream((b"<html>partial", b"</html>"), fail_after=1),
+                headers={"Content-Type": "text/html"},
+            )
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"Content-Type": "text/html"},
+        )
+
+    client = make_client(httpx.MockTransport(handler), max_retries=1)
+    with client:
+        result = client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="filing.htm",
+            out_dir=tmp_path,
+        )
+    expected = tmp_path / "docs" / "0000320193" / "0001140361-26-045775" / "filing.htm"
+    assert calls == 2
+    assert expected.read_bytes() == body
+    assert result.size == len(body)
+    assert result.sha256 == hashlib.sha256(body).hexdigest()
 
 
 def test_document_path_traversal_is_rejected_before_request(tmp_path: Path) -> None:
@@ -356,8 +501,13 @@ def test_document_path_traversal_is_rejected_before_request(tmp_path: Path) -> N
         return httpx.Response(200, content=b"x")
 
     client = make_client(httpx.MockTransport(handler))
-    with client, pytest.raises(ValueError):
-        client.fetch_document("0000320193", "0001140361-26-045775", "../escape.xml", tmp_path)
+    with client, pytest.raises(ValueError, match="primary document path"):
+        client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="../escape.xml",
+            out_dir=tmp_path,
+        )
     assert seen == []
 
 
@@ -377,7 +527,12 @@ def test_valid_document_formats_are_accepted(tmp_path: Path, filename: str, body
 
     client = make_client(httpx.MockTransport(handler))
     with client:
-        result = client.fetch_document("0000320193", "0001140361-26-045775", filename, tmp_path)
+        result = client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document=filename,
+            out_dir=tmp_path,
+        )
     assert result.path.read_bytes() == body
 
 
@@ -400,7 +555,12 @@ def test_binary_documents_are_rejected(tmp_path: Path, body: bytes) -> None:
 
     client = make_client(httpx.MockTransport(handler))
     with client, pytest.raises(ContentValidationError):
-        client.fetch_document("0000320193", "0001140361-26-045775", "filing.htm", tmp_path)
+        client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="filing.htm",
+            out_dir=tmp_path,
+        )
     assert not [path for path in tmp_path.rglob("*") if path.is_file()]
 
 
@@ -413,7 +573,12 @@ def test_pdf_without_magic_is_rejected(tmp_path: Path) -> None:
 
     client = make_client(httpx.MockTransport(handler))
     with client, pytest.raises(ContentValidationError, match="PDF"):
-        client.fetch_document("0000320193", "0001140361-26-045775", "filing.pdf", tmp_path)
+        client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="filing.pdf",
+            out_dir=tmp_path,
+        )
 
 
 def test_disallowed_media_content_type_is_rejected(tmp_path: Path) -> None:
@@ -425,7 +590,12 @@ def test_disallowed_media_content_type_is_rejected(tmp_path: Path) -> None:
 
     client = make_client(httpx.MockTransport(handler))
     with client, pytest.raises(ContentValidationError, match="Content-Type"):
-        client.fetch_document("0000320193", "0001140361-26-045775", "filing.htm", tmp_path)
+        client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="filing.htm",
+            out_dir=tmp_path,
+        )
 
 
 @pytest.mark.parametrize(
@@ -441,7 +611,12 @@ def test_sec_automated_tool_error_pages_are_rejected(tmp_path: Path, marker: byt
 
     client = make_client(httpx.MockTransport(handler))
     with client, pytest.raises(ContentValidationError):
-        client.fetch_document("0000320193", "0001140361-26-045775", "filing.htm", tmp_path)
+        client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="filing.htm",
+            out_dir=tmp_path,
+        )
     assert not list(tmp_path.rglob("*.htm"))
     assert not list(tmp_path.rglob("*.tmp.*"))
 
@@ -457,7 +632,12 @@ def test_document_size_cap_is_enforced(tmp_path: Path) -> None:
 
     client = make_client(httpx.MockTransport(handler), max_doc_bytes=64)
     with client, pytest.raises(ResponseTooLargeError):
-        client.fetch_document("0000320193", "0001140361-26-045775", "filing.htm", tmp_path)
+        client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="filing.htm",
+            out_dir=tmp_path,
+        )
     assert not list(tmp_path.rglob("*.tmp.*"))
 
 
@@ -477,6 +657,11 @@ def test_temp_file_is_cleaned_up_on_base_exception(
     monkeypatch.setattr(os, "replace", explode)
     client = make_client(httpx.MockTransport(handler))
     with client, pytest.raises(KeyboardInterrupt):
-        client.fetch_document("0000320193", "0001140361-26-045775", "filing.htm", tmp_path)
+        client.fetch_document(
+            cik="0000320193",
+            accession_number="0001140361-26-045775",
+            primary_document="filing.htm",
+            out_dir=tmp_path,
+        )
     assert not list(tmp_path.rglob("*.tmp.*"))
     assert not list(tmp_path.rglob("filing.htm"))

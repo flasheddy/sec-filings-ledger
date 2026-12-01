@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -51,7 +51,7 @@ def _require_date(value: str, field_name: str) -> str:
     if not ISO_DATE_RE.fullmatch(value):
         raise ValueError(f"{field_name} must use YYYY-MM-DD")
     try:
-        datetime.strptime(value, "%Y-%m-%d")
+        date.fromisoformat(value)
     except ValueError as exc:
         raise ValueError(f"{field_name} is not a valid calendar date") from exc
     return value
@@ -103,6 +103,7 @@ def build_archive_url(cik: str, accession_number: str, primary_document: str) ->
 
 def document_local_path(
     out_dir: Path,
+    *,
     cik: str,
     accession_number: str,
     primary_document: str,

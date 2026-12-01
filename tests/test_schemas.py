@@ -219,7 +219,7 @@ def test_safe_primary_document_paths_are_accepted(value: str) -> None:
     ],
 )
 def test_unsafe_primary_document_paths_are_rejected(value: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="primary document path"):
         validate_primary_document(value)
 
 
@@ -229,13 +229,18 @@ def test_archive_url_and_local_path() -> None:
     )
     local = document_local_path(
         Path("/tmp/out"),
-        "0000320193",
-        "0001140361-26-045775",
-        "xslF345X05/form4.xml",
+        cik="0000320193",
+        accession_number="0001140361-26-045775",
+        primary_document="xslF345X05/form4.xml",
     )
     assert local == Path("/tmp/out/docs/0000320193/0001140361-26-045775/form4.xml")
-    with pytest.raises(ValueError):
-        document_local_path(Path("/tmp/out"), "0000320193", "bad", "../escape.xml")
+    with pytest.raises(ValueError, match="primary document path"):
+        document_local_path(
+            Path("/tmp/out"),
+            cik="0000320193",
+            accession_number="bad",
+            primary_document="../escape.xml",
+        )
 
 
 def test_documents_schema_matches_contract() -> None:
