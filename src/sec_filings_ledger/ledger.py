@@ -119,6 +119,26 @@ CHANGE_SELECT = """
 """
 
 
+def _normalize_filing_row(metadata: FilingMetadata) -> tuple[object, ...]:
+    """Return filing metadata in the column order shared by INSERT and UPDATE."""
+    return (
+        metadata.cik,
+        metadata.accession_number,
+        metadata.form,
+        metadata.filing_date,
+        metadata.report_date,
+        metadata.acceptance_datetime,
+        metadata.primary_document,
+        metadata.primary_doc_description,
+        metadata.primary_doc_url,
+        metadata.items,
+        metadata.file_number,
+        metadata.size_bytes,
+        int(metadata.is_xbrl),
+        int(metadata.is_inline_xbrl),
+    )
+
+
 class SchemaVersionError(RuntimeError):
     """Raised when an existing ledger has an unsupported schema version."""
 
@@ -258,47 +278,15 @@ class Ledger:
         seen_at: str,
     ) -> str | None:
         current_hash = metadata.record_hash()
+        row = _normalize_filing_row(metadata)
         with self.connection:
             existing = self.connection.execute(
                 "SELECT record_hash FROM filings WHERE cik = ? AND accession_number = ?",
                 (metadata.cik, metadata.accession_number),
             ).fetchone()
             if existing is None:
-                self.connection.execute(
-                    """
-                    INSERT INTO filings (
-                        cik, accession_number, form, filing_date, report_date,
-                        acceptance_datetime, primary_document, primary_doc_description,
-                        primary_doc_url, items, file_number, size_bytes, is_xbrl,
-                        is_inline_xbrl, record_hash, doc_status, doc_attempts,
-                        doc_local_path, doc_sha256, doc_fetched_bytes, doc_fetched_at,
-                        first_seen_run_id, last_seen_run_id, first_seen_at, last_seen_at
-                    ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_requested', 0,
-                        NULL, NULL, NULL, NULL, ?, ?, ?, ?
-                    )
-                    """,
-                    (
-                        metadata.cik,
-                        metadata.accession_number,
-                        metadata.form,
-                        metadata.filing_date,
-                        metadata.report_date,
-                        metadata.acceptance_datetime,
-                        metadata.primary_document,
-                        metadata.primary_doc_description,
-                        metadata.primary_doc_url,
-                        metadata.items,
-                        metadata.file_number,
-                        metadata.size_bytes,
-                        int(metadata.is_xbrl),
-                        int(metadata.is_inline_xbrl),
-                        current_hash,
-                        run_id,
-                        run_id,
-                        seen_at,
-                        seen_at,
-                    ),
+                self._insert_filing_row(
+                    row, record_hash=current_hash, run_id=run_id, seen_at=seen_at
                 )
                 self._insert_change(
                     run_id=run_id,
@@ -312,35 +300,7 @@ class Ledger:
                 return "added"
 
             previous_hash = str(existing["record_hash"])
-            self.connection.execute(
-                """
-                UPDATE filings SET
-                    form = ?, filing_date = ?, report_date = ?, acceptance_datetime = ?,
-                    primary_document = ?, primary_doc_description = ?, primary_doc_url = ?,
-                    items = ?, file_number = ?, size_bytes = ?, is_xbrl = ?,
-                    is_inline_xbrl = ?, record_hash = ?, last_seen_run_id = ?, last_seen_at = ?
-                WHERE cik = ? AND accession_number = ?
-                """,
-                (
-                    metadata.form,
-                    metadata.filing_date,
-                    metadata.report_date,
-                    metadata.acceptance_datetime,
-                    metadata.primary_document,
-                    metadata.primary_doc_description,
-                    metadata.primary_doc_url,
-                    metadata.items,
-                    metadata.file_number,
-                    metadata.size_bytes,
-                    int(metadata.is_xbrl),
-                    int(metadata.is_inline_xbrl),
-                    current_hash,
-                    run_id,
-                    seen_at,
-                    metadata.cik,
-                    metadata.accession_number,
-                ),
-            )
+            self._update_filing_row(row, record_hash=current_hash, run_id=run_id, seen_at=seen_at)
             if previous_hash == current_hash:
                 return None
             self._insert_change(
@@ -353,6 +313,52 @@ class Ledger:
                 current_hash=current_hash,
             )
             return "metadata_updated"
+
+    def _insert_filing_row(
+        self,
+        row: tuple[object, ...],
+        *,
+        record_hash: str,
+        run_id: str,
+        seen_at: str,
+    ) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO filings (
+                cik, accession_number, form, filing_date, report_date,
+                acceptance_datetime, primary_document, primary_doc_description,
+                primary_doc_url, items, file_number, size_bytes, is_xbrl,
+                is_inline_xbrl, record_hash, doc_status, doc_attempts,
+                doc_local_path, doc_sha256, doc_fetched_bytes, doc_fetched_at,
+                first_seen_run_id, last_seen_run_id, first_seen_at, last_seen_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_requested', 0,
+                NULL, NULL, NULL, NULL, ?, ?, ?, ?
+            )
+            """,
+            (*row, record_hash, run_id, run_id, seen_at, seen_at),
+        )
+
+    def _update_filing_row(
+        self,
+        row: tuple[object, ...],
+        *,
+        record_hash: str,
+        run_id: str,
+        seen_at: str,
+    ) -> None:
+        cik, accession_number, *metadata_values = row
+        self.connection.execute(
+            """
+            UPDATE filings SET
+                form = ?, filing_date = ?, report_date = ?, acceptance_datetime = ?,
+                primary_document = ?, primary_doc_description = ?, primary_doc_url = ?,
+                items = ?, file_number = ?, size_bytes = ?, is_xbrl = ?,
+                is_inline_xbrl = ?, record_hash = ?, last_seen_run_id = ?, last_seen_at = ?
+            WHERE cik = ? AND accession_number = ?
+            """,
+            (*metadata_values, record_hash, run_id, seen_at, cik, accession_number),
+        )
 
     def _insert_change(
         self,

@@ -6,7 +6,7 @@ import argparse
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, Protocol
 
 import httpx
 
@@ -46,6 +46,16 @@ class _UsageArgumentParser(argparse.ArgumentParser):
         self.print_usage(sys.stderr)
         sys.stderr.write(f"error: {message}\n")
         raise SystemExit(EXIT_EX_USAGE)
+
+
+class _SubparserFactory(Protocol):
+    def add_parser(
+        self,
+        name: str,
+        *,
+        help: str | None = None,
+        description: str | None = None,
+    ) -> argparse.ArgumentParser: ...
 
 
 def _bounded_int(name: str, minimum: int, maximum: int) -> Callable[[str], int]:
@@ -132,18 +142,7 @@ def _add_common_watchlist_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _build_parser() -> _UsageArgumentParser:
-    parser = _UsageArgumentParser(
-        prog="sec-filings-ledger",
-        description="Track SEC EDGAR filings in a local SQLite ledger.",
-    )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"sec-filings-ledger {__version__}",
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
+def _add_sync_parser(subparsers: _SubparserFactory) -> None:
     sync = subparsers.add_parser(
         "sync",
         help="sync watchlist CIKs from EDGAR",
@@ -220,6 +219,8 @@ def _build_parser() -> _UsageArgumentParser:
         help="export changes.* for this run instead of documents.*",
     )
 
+
+def _add_export_parser(subparsers: _SubparserFactory) -> None:
     export = subparsers.add_parser(
         "export",
         help="export datasets offline from an existing ledger",
@@ -263,6 +264,21 @@ def _build_parser() -> _UsageArgumentParser:
         metavar="CSV",
         help="optional comma-separated form filter",
     )
+
+
+def _build_parser() -> _UsageArgumentParser:
+    parser = _UsageArgumentParser(
+        prog="sec-filings-ledger",
+        description="Track SEC EDGAR filings in a local SQLite ledger.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"sec-filings-ledger {__version__}",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    _add_sync_parser(subparsers)
+    _add_export_parser(subparsers)
     return parser
 
 

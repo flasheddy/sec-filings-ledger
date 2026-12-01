@@ -138,6 +138,55 @@ def test_filing_upsert_added_unchanged_updated(tmp_path: Path) -> None:
         assert changes[1]["current_hash"] == updated.record_hash()
 
 
+def test_filing_upsert_persists_every_metadata_field(tmp_path: Path) -> None:
+    with Ledger.open(tmp_path / "ledger.sqlite") as ledger:
+        create_run(ledger, RUN_ONE)
+        seed_entity(ledger)
+        original = make_metadata()
+        ledger.upsert_filing_metadata(original, run_id=RUN_ONE, seen_at=NOW)
+
+        updated = original.model_copy(
+            update={
+                "form": "10-Q",
+                "filing_date": "2026-11-10",
+                "report_date": "2026-11-06",
+                "acceptance_datetime": "2026-11-10T22:31:41Z",
+                "primary_document": "updated.htm",
+                "primary_doc_description": "UPDATED",
+                "primary_doc_url": build_archive_url(
+                    original.cik, original.accession_number, "updated.htm"
+                ),
+                "items": "1.01",
+                "file_number": "001-99999",
+                "size_bytes": 2048,
+                "is_xbrl": False,
+                "is_inline_xbrl": False,
+            }
+        )
+        assert (
+            ledger.upsert_filing_metadata(updated, run_id=RUN_ONE, seen_at=NOW)
+            == "metadata_updated"
+        )
+
+        row = ledger.connection.execute(
+            "SELECT * FROM filings WHERE cik = ? AND accession_number = ?",
+            (updated.cik, updated.accession_number),
+        ).fetchone()
+        assert row["form"] == "10-Q"
+        assert row["filing_date"] == "2026-11-10"
+        assert row["report_date"] == "2026-11-06"
+        assert row["acceptance_datetime"] == "2026-11-10T22:31:41Z"
+        assert row["primary_document"] == "updated.htm"
+        assert row["primary_doc_description"] == "UPDATED"
+        assert row["primary_doc_url"] == updated.primary_doc_url
+        assert row["items"] == "1.01"
+        assert row["file_number"] == "001-99999"
+        assert row["size_bytes"] == 2048
+        assert row["is_xbrl"] == 0
+        assert row["is_inline_xbrl"] == 0
+        assert row["record_hash"] == updated.record_hash()
+
+
 def test_document_fetch_change_has_equal_previous_and_current_hash(tmp_path: Path) -> None:
     with Ledger.open(tmp_path / "ledger.sqlite") as ledger:
         create_run(ledger, RUN_ONE)
