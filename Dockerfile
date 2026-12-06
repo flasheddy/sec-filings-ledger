@@ -9,7 +9,7 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never \
     PYTHONUNBUFFERED=1
 
-COPY pyproject.toml uv.lock .python-version README.md ./
+COPY pyproject.toml uv.lock .python-version README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
@@ -19,7 +19,9 @@ RUN useradd --create-home --shell /usr/sbin/nologin appuser \
     && mkdir -p /app/out \
     && chown -R appuser:appuser /app
 
+ENV PATH="/app/.venv/bin:$PATH"
+
 USER appuser
 
-ENTRYPOINT ["uv", "run", "--no-sync", "python", "-m", "sec_filings_ledger"]
+ENTRYPOINT ["sec-filings-ledger"]
 CMD ["--help"]

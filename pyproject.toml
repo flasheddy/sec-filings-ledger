@@ -3,7 +3,8 @@ name = "sec-filings-ledger"
 version = "0.1.0"
 description = "Track SEC EDGAR filings in a local SQLite ledger and export snapshots or deltas."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13"
 dependencies = [
     "httpx>=0.28.0",
@@ -23,7 +24,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
@@ -32,7 +33,7 @@ packages = ["src/sec_filings_ledger"]
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-extend-exclude = ["proposal", "out"]
+extend-exclude = ["out"]
 
 [tool.ruff.lint]
 preview = true
