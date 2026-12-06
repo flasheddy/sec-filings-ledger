@@ -16,6 +16,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
+from sec_filings_ledger.boundary import BoundaryError, validate_https_url
 from sec_filings_ledger.schemas import (
     build_archive_url,
     document_local_path,
@@ -130,7 +131,11 @@ def _reject_path_traversal(path: str) -> None:
         raise UrlNotAllowedError("URL paths must not traverse directories")
 
 
-def _parse_https_url(url: str) -> httpx.URL:
+def _parse_https_url(url: str) -> tuple[httpx.URL, str]:
+    try:
+        host = validate_https_url(url)
+    except BoundaryError as exc:
+        raise UrlNotAllowedError(str(exc)) from exc
     try:
         raw_path = unquote(urlsplit(url).path)
     except ValueError as exc:
@@ -149,7 +154,7 @@ def _parse_https_url(url: str) -> httpx.URL:
         raise UrlNotAllowedError("URLs must not contain fragments")
     if port not in (None, 443):
         raise UrlNotAllowedError("only the default https port is allowed")
-    return parsed
+    return parsed, host
 
 
 def _decoded_path(parsed: httpx.URL) -> str:
@@ -158,21 +163,21 @@ def _decoded_path(parsed: httpx.URL) -> str:
     return path
 
 
-def _validate_submissions_url(parsed: httpx.URL, path: str) -> None:
-    if parsed.host != SUBMISSIONS_HOST:
+def _validate_submissions_url(host: str, path: str) -> None:
+    if host != SUBMISSIONS_HOST:
         raise UrlNotAllowedError(f"submissions host must be {SUBMISSIONS_HOST}")
     if not re.fullmatch(r"/submissions/CIK[0-9]{10}\.json", path):
         raise UrlNotAllowedError("submissions URL must target a CIK submissions JSON file")
 
 
-def _validate_document_url(parsed: httpx.URL, path: str) -> None:
-    if parsed.host != DOCUMENT_HOST:
+def _validate_document_url(host: str, path: str) -> None:
+    if host != DOCUMENT_HOST:
         raise UrlNotAllowedError(f"document host must be {DOCUMENT_HOST}")
     if not path.startswith(ARCHIVE_PREFIX):
         raise UrlNotAllowedError("document URL must be under the EDGAR archive path")
 
 
-_URL_VALIDATORS: dict[str, Callable[[httpx.URL, str], None]] = {
+_URL_VALIDATORS: dict[str, Callable[[str, str], None]] = {
     "submissions": _validate_submissions_url,
     "document": _validate_document_url,
 }
@@ -180,13 +185,13 @@ _URL_VALIDATORS: dict[str, Callable[[httpx.URL, str], None]] = {
 
 def validate_url(url: str, *, kind: Literal["submissions", "document"]) -> str:
     """Validate one EDGAR URL against scheme, host, port, and path rules."""
-    parsed = _parse_https_url(url)
+    parsed, host = _parse_https_url(url)
     path = _decoded_path(parsed)
     try:
         validator = _URL_VALIDATORS[kind]
     except KeyError:
         raise UrlNotAllowedError(f"unsupported URL kind: {kind}") from None
-    validator(parsed, path)
+    validator(host, path)
     return url
 
 

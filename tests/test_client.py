@@ -107,6 +107,10 @@ def test_validate_url_accepts_allowlisted_urls(
         ("https://data.sec.gov/other.json", "submissions"),
         ("https://www.sec.gov/not-archives/x.htm", "document"),
         ("https://www.sec.gov/Archives/edgar/data/../x.htm", "document"),
+        ("https://127.0.0.1/submissions/CIK0000320193.json", "submissions"),
+        ("https://169.254.169.254/submissions/CIK0000320193.json", "submissions"),
+        ("https://[::1]/submissions/CIK0000320193.json", "submissions"),
+        ("https://localhost/submissions/CIK0000320193.json", "submissions"),
     ],
 )
 def test_validate_url_rejects_disallowed_urls(
