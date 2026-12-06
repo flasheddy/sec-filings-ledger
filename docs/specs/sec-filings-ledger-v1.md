@@ -72,17 +72,19 @@ Exports datasets offline from an existing `<out-dir>/ledger.sqlite` (no network 
 | `--cik <CIK>` | none (repeatable) | Optional CIK filter. |
 | `--forms <CSV>` | none | Optional form filter. |
 
+Invoking `sec-filings-ledger` with no arguments prints top-level help and exits `0`. Invalid or unknown arguments exit `64`.
+
 ### Exit Codes (Unchanged 5-Code Contract)
 
-Exact constant names defined in `src/sec_filings_ledger/exit_codes.py` (`EXIT_SUCCESS`, `EXIT_SCHEMA_ERROR`, `EXIT_EMPTY_BATCH`, `EXIT_EX_USAGE`, `EXIT_UNAVAILABLE`), with deterministic mixed-failure precedence **`64 > 69 > 1 > 3 > 0`**:
+Exact constant names defined in `src/sec_filings_ledger/exit_codes.py` (`EXIT_SUCCESS`, `EXIT_SCHEMA_ERROR`, `EXIT_EMPTY_BATCH`, `EXIT_EX_USAGE`, `EXIT_UNAVAILABLE`), with deterministic mixed-failure precedence **`64 > 1 > 69 > 3 > 0`** resolved by `resolve_batch_exit`:
 
 | Code | Constant | Condition |
 | :--- | :--- | :--- |
 | `0` | `EXIT_SUCCESS` | Full `sync`/`export` produced at least one total row (including a sync with 0 *new* filings against an existing non-empty ledger, or partial per-item errors logged to stderr and `run_errors` when `>= 1` CIK succeeded), or `--changed-only` completed cleanly against an existing ledger (including 0 changed rows). |
-| `1` | `EXIT_SCHEMA_ERROR` | Existing `ledger.sqlite` failed `PRAGMA user_version = 1` check, or strict schema validation failed and zero CIKs succeeded (with no `EXIT_UNAVAILABLE` failures). |
+| `1` | `EXIT_SCHEMA_ERROR` | Existing `ledger.sqlite` failed `PRAGMA user_version = 1` check, or strict schema validation failed and zero CIKs succeeded, including runs with mixed schema and transport failures (schema takes precedence over `EXIT_UNAVAILABLE`). |
 | `3` | `EXIT_EMPTY_BATCH` | Full `sync` or full `export` completed without fatal errors and produced **0 total rows** (never used for a sync with 0 *new* filings against a non-empty ledger, nor for `--changed-only` with 0 deltas). |
 | `64` | `EXIT_EX_USAGE` | Invalid CLI flags, invalid/missing `SEC_USER_AGENT`, bad watchlist/CIK/bounds, or missing `ledger.sqlite` / unknown `--run-id` on `export`. Checked **before** any filesystem or network side effects. |
-| `69` | `EXIT_UNAVAILABLE` | Transport/HTTP/rate-limit failure prevented all CIKs from syncing (including mixed all-CIK-failure runs with both transport and schema errors), or fatal SQLite/filesystem error occurred. |
+| `69` | `EXIT_UNAVAILABLE` | Transport/HTTP/rate-limit failure prevented all CIKs from syncing with no schema failures, or fatal SQLite/filesystem error occurred. |
 
 **Empty-batch & delta export rules**:
 
@@ -99,6 +101,7 @@ Before creating `<out-dir>`, opening SQLite, or instantiating HTTP connections, 
 - Printable ASCII (`0x20..0x7E`), length `8..200`, no CR/LF or control characters.
 - At least two whitespace-separated tokens (identifying application/entity plus contact).
 - At least one token matching an email contact pattern (`^<?[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}>?$`).
+- Rejects the `.env.example` sample contact (`you@example.com`) and unexpanded placeholders such as `<sample company>`, `${VAR}`, `your_*_here`, `changeme`, or `todo`.
 - Failure exits `64` immediately with a clear message on `stderr`.
 
 ### URL Allowlist & Redirect Safety
@@ -320,6 +323,7 @@ Ordered by `(changed_at DESC, cik ASC, accession_number ASC, change_type ASC)`.
 src/sec_filings_ledger/
 ├── __init__.py
 ├── __main__.py
+├── boundary.py     # stdlib-only URL, host, .env, and atomic-write helpers
 ├── cli.py          # argparse boundary (sync, export, --version, --help)
 ├── config.py       # .env loader, SEC_USER_AGENT validation, watchlist/CIK parsing
 ├── client.py       # sync httpx client, allowlist, rate limiter, retries, streaming caps
@@ -327,7 +331,7 @@ src/sec_filings_ledger/
 ├── ledger.py       # sqlite3 DDL, transactional upserts, change detection, queries
 ├── exporter.py     # atomic CSV & Parquet writers
 ├── pipeline.py     # sync/export orchestration, per-item error isolation, exit mapping
-└── exit_codes.py   # 0, 1, 3, 64, 69
+└── exit_codes.py   # canonical 0/1/3/64/69 codes and batch precedence
 ```
 
 ### Additional Deliverables After Approval
@@ -352,5 +356,5 @@ All tests run offline (`just check`: `ruff`, `basedpyright`, `gitleaks`, `pytest
 1. **Fail-closed compliance**: missing/invalid `SEC_USER_AGENT`, bad CIKs/flags/bounds exit `64` (`EXIT_EX_USAGE`) without creating `out/` or issuing requests; `PRAGMA user_version != 1` on existing ledger exits `1` (`EXIT_SCHEMA_ERROR`).
 2. **Boundary & transport safety**: allowlist rejection (non-HTTPS, wrong host, non-443 port, off-host redirect), safe subpath acceptance (`xslF345X05/form4.xml` saved locally as `form4.xml`) and path-traversal rejection in `primaryDocument`, `"" -> None` normalization before ISO validation, `items` as `list[list[str]]`, empty/`None` filtering on `tickers`/`exchanges`, `--since` coverage stderr warning, rate-limiter interval & `Retry-After` backoff (clock/sleep injected), size-cap enforcement (20 MiB default), EDGAR format magic-byte/content validation (HTML/XML/TXT/PDF acceptance, binary rejection, SEC automated-tool/rate-limit HTML error page rejection), and temp-file cleanup on `BaseException`.
 3. **Ledger idempotency, empty-batch, retries & deltas**: initial sync (`added`), unchanged re-sync against existing non-empty ledger (full sync exits `0` and exports all ledger rows even after CIK removal from watchlist; `--changed-only` writes valid 0-row `changes.*`, leaves `documents.*` untouched, exits `0`), full run/export with 0 total rows (writes valid 0-row `documents.*`, exits `3`), metadata update (`metadata_updated`), and opt-in doc download (`doc_fetched` with `previous_hash == current_hash`, `skipped_limit` global cap, `doc_attempts` cap of 3, and `primary_document is None` remaining `not_requested` without consuming budget or logging `run_errors`).
-4. **Error isolation & exit precedence**: single failing CIK or document records in `run_errors` and continues the remaining batch; verify mixed-failure precedence `64 > 69 > 1 > 3 > 0`.
+4. **Error isolation & exit precedence**: single failing CIK or document records in `run_errors` and continues the remaining batch; verify mixed-failure precedence `64 > 1 > 69 > 3 > 0`, transport-only failure exit `69`, and bare invocation exit `0`.
 5. **Contract completeness**: assert `PRAGMA user_version = 1`, every SQLite table, column order, type, nullability, and CHECK constraint, plus every CSV and Parquet column order, Arrow type, and nullability end-to-end via CLI.
