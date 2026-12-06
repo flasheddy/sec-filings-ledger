@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from sec_filings_ledger.client import EdgarClient
+from sec_filings_ledger.exit_codes import resolve_batch_exit
 from sec_filings_ledger.ledger import Ledger
 from sec_filings_ledger.pipeline import (
     ExportOptions,
@@ -22,7 +23,6 @@ from sec_filings_ledger.pipeline import (
     _sync_one_cik,
     run_export,
     run_sync,
-    select_exit_code,
 )
 from sec_filings_ledger.schemas import SubmissionsResponse
 from tests.conftest import (
@@ -682,7 +682,7 @@ def test_all_schema_failures_exit_schema_error(tmp_path: Path) -> None:
         assert errors[0]["stage"] == "validate_submissions"
 
 
-def test_mixed_schema_and_transport_failures_exit_unavailable(tmp_path: Path) -> None:
+def test_mixed_schema_and_transport_failures_exit_schema_error(tmp_path: Path) -> None:
     broken = read_fixture_json("submissions_aapl.json")
     broken["filings"]["recent"]["form"].pop()
     handler = EdgarHandler({TICKER_CIK: broken}, fail_ciks=(SECOND_CIK,))
@@ -691,7 +691,7 @@ def test_mixed_schema_and_transport_failures_exit_unavailable(tmp_path: Path) ->
             sync_options(tmp_path, ciks=(TICKER_CIK, SECOND_CIK)),
             transport=handler.transport(),
         )
-        == 69
+        == 1
     )
 
 
@@ -819,13 +819,14 @@ def test_ledger_open_without_error_code_exits_unavailable(
     assert "ledger open failed without an error code" in report.errors
 
 
-def test_select_exit_code_precedence() -> None:
-    assert select_exit_code([0, 3, 1, 69, 64]) == 64
-    assert select_exit_code([0, 3, 1, 69]) == 69
-    assert select_exit_code([0, 3, 1]) == 1
-    assert select_exit_code([0, 3]) == 3
-    assert select_exit_code([0]) == 0
-    assert select_exit_code([]) == 0
+def test_resolve_batch_exit_precedence() -> None:
+    assert resolve_batch_exit([0, 3, 1, 69, 64]) == 64
+    assert resolve_batch_exit([0, 3, 1, 69]) == 1
+    assert resolve_batch_exit([0, 3, 69]) == 69
+    assert resolve_batch_exit([0, 3, 1]) == 1
+    assert resolve_batch_exit([0, 3]) == 3
+    assert resolve_batch_exit([0]) == 0
+    assert resolve_batch_exit([]) == 0
 
 
 def test_sync_rejects_invalid_user_agent_before_side_effects(tmp_path: Path) -> None:

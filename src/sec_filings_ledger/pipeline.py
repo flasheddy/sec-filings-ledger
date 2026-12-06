@@ -23,22 +23,14 @@ from sec_filings_ledger.client import (
 from sec_filings_ledger.config import ConfigError, normalize_cik, validate_user_agent
 from sec_filings_ledger.exit_codes import (
     EXIT_EMPTY_BATCH,
-    EXIT_EX_USAGE,
     EXIT_SCHEMA_ERROR,
     EXIT_SUCCESS,
     EXIT_UNAVAILABLE,
+    resolve_batch_exit,
 )
 from sec_filings_ledger.exporter import FileMode, export_changes, export_documents
 from sec_filings_ledger.ledger import Ledger, SchemaVersionError
 from sec_filings_ledger.schemas import FilingMetadata, SubmissionsResponse
-
-_EXIT_PRECEDENCE = {
-    EXIT_SUCCESS: 0,
-    EXIT_EMPTY_BATCH: 1,
-    EXIT_SCHEMA_ERROR: 2,
-    EXIT_UNAVAILABLE: 3,
-    EXIT_EX_USAGE: 4,
-}
 
 
 class UsageError(ValueError):
@@ -99,11 +91,6 @@ class ExportOptions:
     run_id: str | None = None
     ciks: tuple[str, ...] = ()
     forms: tuple[str, ...] = ()
-
-
-def select_exit_code(codes: Iterable[int]) -> int:
-    """Choose the highest-precedence code (64 > 69 > 1 > 3 > 0)."""
-    return max(codes, key=lambda code: _EXIT_PRECEDENCE.get(code, 0), default=EXIT_SUCCESS)
 
 
 def _utcnow() -> datetime:
@@ -326,24 +313,26 @@ def _sync_exit_code(
     report: Reporter,
 ) -> int:
     if not state.synced_ciks:
-        failure_codes = [EXIT_SCHEMA_ERROR]
-        if "unavailable" in state.failure_kinds:
-            failure_codes.append(EXIT_UNAVAILABLE)
-        return select_exit_code(failure_codes)
+        failure_codes = {
+            "schema": EXIT_SCHEMA_ERROR,
+            "unavailable": EXIT_UNAVAILABLE,
+        }
+        codes = [failure_codes[kind] for kind in state.failure_kinds if kind in failure_codes]
+        return resolve_batch_exit(codes or [EXIT_UNAVAILABLE])
     try:
         exported_paths = _export_after_sync(options, ledger=ledger, run_id=run_id)
     except Exception as exc:  # noqa: BLE001 - export failures map to unavailable
         report.error(f"export failed: {exc}")
-        return select_exit_code([EXIT_UNAVAILABLE])
+        return resolve_batch_exit([EXIT_UNAVAILABLE])
     if exported_paths:
         report.info("exported: " + ", ".join(str(path) for path in exported_paths))
     if options.changed_only:
-        return select_exit_code([EXIT_SUCCESS])
+        return resolve_batch_exit([EXIT_SUCCESS])
     total_rows = ledger.count_all_documents()
     terminal_codes = [EXIT_SUCCESS]
     if total_rows == 0 and error_count == 0:
         terminal_codes.append(EXIT_EMPTY_BATCH)
-    return select_exit_code(terminal_codes)
+    return resolve_batch_exit(terminal_codes)
 
 
 def _sync_ciks(
@@ -624,7 +613,7 @@ def _export_changed_rows(
     )
     paths = export_changes(rows, options.out_dir, mode)
     report.info("exported: " + ", ".join(str(path) for path in paths))
-    return select_exit_code([EXIT_SUCCESS])
+    return resolve_batch_exit([EXIT_SUCCESS])
 
 
 def _export_document_rows(
@@ -642,8 +631,8 @@ def _export_document_rows(
     paths = export_documents(rows, options.out_dir, mode)
     report.info("exported: " + ", ".join(str(path) for path in paths))
     if not rows:
-        return select_exit_code([EXIT_EMPTY_BATCH])
-    return select_exit_code([EXIT_SUCCESS])
+        return resolve_batch_exit([EXIT_EMPTY_BATCH])
+    return resolve_batch_exit([EXIT_SUCCESS])
 
 
 def run_export(options: ExportOptions, *, report: Reporter | None = None) -> int:
@@ -672,7 +661,7 @@ def run_export(options: ExportOptions, *, report: Reporter | None = None) -> int
         raise
     except Exception as exc:  # noqa: BLE001 - export failures map to unavailable
         reporter.error(f"export failed: {exc}")
-        return select_exit_code([EXIT_UNAVAILABLE])
+        return resolve_batch_exit([EXIT_UNAVAILABLE])
     finally:
         ledger.close()
 
@@ -684,5 +673,4 @@ __all__ = [
     "UsageError",
     "run_export",
     "run_sync",
-    "select_exit_code",
 ]
