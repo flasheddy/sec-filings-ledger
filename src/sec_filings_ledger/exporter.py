@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import csv
-import os
-import uuid
+import io
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -12,6 +11,7 @@ from typing import Any, Literal, cast
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from sec_filings_ledger.boundary import atomic_write_bytes, atomic_write_text
 from sec_filings_ledger.schemas import CHANGES_SCHEMA, DOCUMENTS_SCHEMA
 
 FileMode = Literal["csv", "parquet", "both"]
@@ -71,25 +71,17 @@ def _write_csv(
     destination: Path,
     schema: pa.Schema,
 ) -> Path:
-    temp_path = destination.parent / f".{destination.name}.tmp.{uuid.uuid4().hex}"
-    try:
-        with temp_path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle, lineterminator="\n")
-            writer.writerow(schema.names)
-            for row in rows:
-                writer.writerow(
-                    [
-                        _csv_value(row.get(name), arrow_type)
-                        for name, arrow_type, _ in _schema_fields(schema)
-                    ]
-                )
-            handle.flush()
-            os.fsync(handle.fileno())
-        temp_path.replace(destination)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
-    return destination
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(schema.names)
+    for row in rows:
+        writer.writerow(
+            [
+                _csv_value(row.get(name), arrow_type)
+                for name, arrow_type, _ in _schema_fields(schema)
+            ]
+        )
+    return atomic_write_text(destination, buffer.getvalue())
 
 
 def _csv_value(value: Any, arrow_type: pa.DataType) -> str:
@@ -123,17 +115,9 @@ def _write_parquet(
             )
         )
     table = pa.Table.from_arrays(arrays, schema=schema)
-    temp_path = destination.parent / f".{destination.name}.tmp.{uuid.uuid4().hex}"
-    try:
-        with temp_path.open("wb") as handle:
-            pq.write_table(table, handle)  # pyright: ignore[reportUnknownMemberType]
-            handle.flush()
-            os.fsync(handle.fileno())
-        temp_path.replace(destination)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
-    return destination
+    buffer = io.BytesIO()
+    pq.write_table(table, buffer)  # pyright: ignore[reportUnknownMemberType]
+    return atomic_write_bytes(destination, buffer.getvalue())
 
 
 def _schema_fields(schema: pa.Schema) -> list[tuple[str, pa.DataType, bool]]:

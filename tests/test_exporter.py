@@ -142,7 +142,7 @@ def test_temp_files_are_removed_on_failure(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(os, "replace", explode)
     with pytest.raises(KeyboardInterrupt):
         export_documents([DOCUMENT_ROW], tmp_path, "both")
-    assert not list(tmp_path.glob("*.tmp.*"))
+    assert list(tmp_path.iterdir()) == []
     assert not (tmp_path / "documents.csv").exists()
     assert not (tmp_path / "documents.parquet").exists()
 
@@ -157,7 +157,7 @@ def test_parquet_temp_file_is_removed_on_failure(
     monkeypatch.setattr(os, "replace", explode)
     with pytest.raises(KeyboardInterrupt):
         export_documents([DOCUMENT_ROW], tmp_path, "parquet")
-    assert not list(tmp_path.glob("*.tmp.*"))
+    assert list(tmp_path.iterdir()) == []
     assert not (tmp_path / "documents.parquet").exists()
 
 
