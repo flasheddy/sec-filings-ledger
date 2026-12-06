@@ -19,7 +19,7 @@ from sec_filings_ledger.config import (
     parse_watchlist,
     resolve_user_agent,
 )
-from sec_filings_ledger.exit_codes import EXIT_EX_USAGE
+from sec_filings_ledger.exit_codes import EXIT_EX_USAGE, EXIT_SUCCESS
 from sec_filings_ledger.pipeline import (
     ExportOptions,
     Reporter,
@@ -341,9 +341,13 @@ def main(
     transport: httpx.BaseTransport | None = None,
 ) -> int:
     """Run the CLI and return a canonical exit code."""
+    raw_args = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
+    if not raw_args:
+        parser.print_help()
+        return EXIT_SUCCESS
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(raw_args)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_EX_USAGE
     report = _ConsoleReporter()

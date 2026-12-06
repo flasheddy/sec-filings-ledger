@@ -47,8 +47,12 @@ def test_help_lists_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
     assert "export" in output
 
 
-def test_no_subcommand_is_usage_error() -> None:
-    assert main([]) == 64
+def test_no_subcommand_prints_help_and_succeeds(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([]) == 0
+    output = capsys.readouterr().out
+    assert "usage" in output.lower()
+    assert "sync" in output
+    assert "export" in output
 
 
 def test_unknown_flag_is_usage_error() -> None:
@@ -112,6 +116,23 @@ def test_invalid_user_agent_fails_closed(cli_env: Path, capsys: pytest.CaptureFi
         == 64
     )
     assert "User-Agent" in capsys.readouterr().err or "user agent" in capsys.readouterr().err
+    assert not (cli_env / "out").exists()
+    assert handler.requests == []
+
+
+def test_env_example_placeholder_fails_closed(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    (cli_env / ".env").write_text(
+        "SEC_USER_AGENT=sec-filings-ledger/0.1 you@example.com\n",
+        encoding="utf-8",
+    )
+    handler = EdgarHandler({TICKER_CIK: read_fixture_json("submissions_aapl.json")})
+    assert main(["sync", "--cik", "320193"], transport=handler.transport()) == 64
+    assert "placeholder" in capsys.readouterr().err.lower()
     assert not (cli_env / "out").exists()
     assert handler.requests == []
 
@@ -287,6 +308,20 @@ def test_module_entrypoint_help() -> None:
 
     result = subprocess.run(
         [sys.executable, "-m", "sec_filings_ledger", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "usage" in result.stdout.lower()
+
+
+def test_module_entrypoint_without_args_prints_help() -> None:
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-m", "sec_filings_ledger"],
         capture_output=True,
         text=True,
         check=False,
