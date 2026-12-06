@@ -8,10 +8,12 @@ from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
+from sec_filings_ledger import boundary
+from sec_filings_ledger.boundary import is_dotenv_example_placeholder
+
 USER_AGENT_ENV = "SEC_USER_AGENT"
 USER_AGENT_EMAIL_RE = re.compile(r"^<?[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}>?$")
 CIK_RE = re.compile(r"^[0-9]{1,10}$")
-DOTENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SINCE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
@@ -21,35 +23,10 @@ class ConfigError(ValueError):
 
 def load_dotenv(path: Path) -> dict[str, str]:
     """Parse a minimal ``.env`` file without overriding process state."""
-    if not path.is_file():
-        return {}
     try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"cannot read .env file: {path}") from exc
-
-    values: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].lstrip()
-        key, separator, value = line.partition("=")
-        key = key.strip()
-        if not separator or not DOTENV_KEY_RE.fullmatch(key):
-            continue
-        value = value.strip()
-        if value and value[0] in {"'", '"'}:
-            quote = value[0]
-            end = value.find(quote, 1)
-            if end == -1:
-                raise ConfigError(f"unclosed quote in {path} for {key}")
-            value = value[1:end]
-        else:
-            value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
-        values[key] = value
-    return values
+        return boundary.load_dotenv(path)
+    except boundary.BoundaryError as exc:
+        raise ConfigError(str(exc)) from exc
 
 
 def validate_user_agent(value: str) -> str:
@@ -58,6 +35,8 @@ def validate_user_agent(value: str) -> str:
         raise ConfigError("SEC_USER_AGENT User-Agent must be 8..200 characters long")
     if any(not 0x20 <= ord(character) <= 0x7E for character in value):
         raise ConfigError("SEC_USER_AGENT User-Agent must contain printable ASCII characters only")
+    if is_dotenv_example_placeholder(value):
+        raise ConfigError("SEC_USER_AGENT still contains a sample placeholder")
     tokens = value.split()
     if len(tokens) < 2:
         raise ConfigError("SEC_USER_AGENT User-Agent must identify the application and a contact")

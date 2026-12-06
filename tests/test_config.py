@@ -114,6 +114,28 @@ def test_valid_user_agent_tokens() -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        "sec-filings-ledger/0.1 you@example.com",
+        "app/1.0 <you@example.com>",
+    ],
+)
+def test_validate_user_agent_rejects_env_example_placeholder(value: str) -> None:
+    with pytest.raises(ConfigError, match="placeholder"):
+        validate_user_agent(value)
+
+
+def test_resolve_user_agent_rejects_dotenv_placeholder(tmp_path: Path) -> None:
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "SEC_USER_AGENT=sec-filings-ledger/0.1 you@example.com\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="placeholder"):
+        resolve_user_agent(None, environ={}, dotenv_path=dotenv)
+
+
+@pytest.mark.parametrize(
     ("raw", "expected"),
     [
         ("320193", "0000320193"),
